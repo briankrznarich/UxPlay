@@ -68,6 +68,9 @@
 # endif
 #endif
 
+#ifdef ENABLE_FLEETPOST
+#include "fp/client.h"
+#endif
 #include "lib/raop.h"
 extern "C" {
 #include "lib/netutils.h"
@@ -1113,6 +1116,9 @@ static std::string random_mac () {
 }
 
 static void print_info (char *name) {
+#ifdef ENABLE_FLEETPOST
+    fp_help();
+#endif
     printf("UxPlay %s: An open-source AirPlay mirroring server.\n", VERSION);
     printf("=========== Website: https://github.com/FDH2/UxPlay ==========\n");
     printf("Usage: %s [-n name] [-s wxh] [-p [n]] [(other options)]\n", name);
@@ -1625,6 +1631,11 @@ static void parse_arguments (int argc, char *argv[]) {
     }
     for (int i = 1; i < argc; i++) {
         std::string arg(argv[i]);
+#ifdef ENABLE_FLEETPOST
+        if (fp_option(argc, argv, &i)) {
+            continue;
+        }
+#endif
         if (arg == "-multi") {
 #ifdef ENABLE_MULTIDEVICE
             unsigned int limit = 128;
@@ -2800,6 +2811,9 @@ extern "C" void conn_destroy (void *cls) {
     open_connections--;
     LOGD("Open connections: %i", open_connections);
     if (open_connections == 0) {
+#ifdef ENABLE_FLEETPOST
+        fp_disconnected();
+#endif
 #ifdef ENABLE_MULTIDEVICE
         multidevice::worker_video(false);
 #endif
@@ -2822,6 +2836,9 @@ extern "C" void conn_feedback (void *cls) {
 }
 
 extern "C" void conn_reset (void *cls, int reason) {
+#ifdef ENABLE_FLEETPOST
+    fp_disconnected();
+#endif
     switch (reason) {
     case 1:
         LOGI("*** ERROR lost connection with client (network problem?)");
@@ -2862,6 +2879,9 @@ extern "C" void report_client_request(void *cls, char *deviceid, char * model, c
     // Pass device model to renderer for device frame display
 #ifdef ENABLE_MULTIDEVICE
     if (*admit) multidevice::worker_event("client", deviceid, name, model);
+#endif
+#ifdef ENABLE_FLEETPOST
+    if (*admit) fp_client(deviceid, name, model);
 #endif
     if (*admit && use_video) {
         video_renderer_set_device_model(model, name);
@@ -3660,6 +3680,30 @@ int main (int argc, char *argv[]) {
         read_config_file(config_file.c_str(), argv[0]);
     }
     parse_arguments (argc, argv);
+#ifdef ENABLE_FLEETPOST
+    if (fp_prepare()) exit(1);
+    if (fp_enabled()) {
+#ifdef ENABLE_MULTIDEVICE
+        // Workers receive the phone peer IP from the supervisor, including
+        // a manually launched single-device receiver.
+        if (!fp_test_source() && !multidevice::worker_enabled() && !multidevice_limit) {
+            multidevice_limit = 1;
+        }
+        if (fp_test_source() || multidevice::worker_enabled()) fp_start();
+#else
+        if (!fp_test_source()) {
+            fprintf(stderr, "FleetPost requires ENABLE_MULTIDEVICE for phone peer addressing\n");
+            exit(1);
+        }
+        fp_start();
+#endif
+        if (fp_test_source()) {
+            gst_init(&argc, &argv);
+            exit(fp_run_test_source());
+        }
+    }
+#endif
+
 
     configure_bind_address();
 
@@ -4061,6 +4105,9 @@ int main (int argc, char *argv[]) {
 }
  
 static void cleanup() {
+#ifdef ENABLE_FLEETPOST
+    fp_stop();
+#endif
     if (use_audio) {
         audio_renderer_destroy();
     }

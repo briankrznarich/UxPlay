@@ -1,3 +1,5 @@
+**FleetPost `fp` branch:** see [media client setup](docs/FLEETPOST.md).
+
 > **Experimental fork feature:** `-multi N` adds multiple screen-mirroring workers
 > behind one advertised receiver. See [MULTIDEVICE.md](MULTIDEVICE.md) for build/run
 > instructions, scope, architecture and verification status. Report issues with
