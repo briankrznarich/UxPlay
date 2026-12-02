@@ -54,6 +54,8 @@
 #include <sys/utsname.h>
 #include <sys/socket.h>
 #include <ifaddrs.h>
+#include <net/if.h>
+#include <arpa/inet.h>
 #include <sys/types.h>
 #include <pwd.h>
 # ifdef __linux__
@@ -67,6 +69,9 @@
 #endif
 
 #include "lib/raop.h"
+extern "C" {
+#include "lib/netutils.h"
+}
 #include "lib/stream.h"
 #include "lib/logger.h"
 #include "lib/crypto.h"
@@ -108,6 +113,8 @@ static bool server_name_is_utf8 = false;
 static dnssd_t *dnssd = NULL;
 static raop_t *raop = NULL;
 static logger_t *render_logger = NULL;
+static std::string bind_target, bind_address;
+static unsigned int bind_interface_index = 0;
 static bool audio_sync = false;
 static bool video_sync = true;
 static int64_t audio_delay_alac = 0;
@@ -1115,6 +1122,8 @@ static void print_info (char *name) {
     printf("-multi n  Experimental: accept up to n devices under one receiver name (1-128)\n");
 #endif
     printf("-nh       Do not add \"@hostname\" at the end of AirPlay server name\n");
+    printf("-bind IP|IFACE  Bind AirPlay listeners to one local IPv4 address/interface\n");
+    printf("          and scope Bonjour to that interface (external DNS-SD required)\n");
     printf("-h265     Support h265 (4K) video (with h265 versions of h264 plugins)\n");
     printf("-mp4 [fn] Record (non-HLS)audio/video to mp4 file \"fn.[n].[format].mp4\"\n");
     printf("          n=1,2,.. format = H264/5, ALAC/AAC. Default fn=\"recording\"\n");
@@ -1628,6 +1637,12 @@ static void parse_arguments (int argc, char *argv[]) {
             fprintf(stderr, "This build does not include multi-device support\n");
             exit(1);
 #endif
+        } else if (arg == "-bind") {
+            if (i + 1 >= argc || !argv[i+1][0] || argv[i+1][0] == '-') {
+                fprintf(stderr, "-bind requires a local IPv4 address or interface name\n");
+                exit(1);
+            }
+            bind_target = argv[++i];
         } else if (arg == "-rc") {
             i++;  //specifies startup file: has already been processed
         } else if (arg == "-allow") {
@@ -2517,6 +2532,7 @@ static int start_dnssd(std::vector<char> hw_addr, std::string name) {
         LOGE("Could not initialize dnssd library!: error %d", dnssd_error);
         return 1;
     }
+    dnssd->interface_index = bind_interface_index;
 
 #if defined(__APPLE__) && defined(UXPLAY_HAVE_APPLE_P2P)
     /* support for p2p (macOS only) */
@@ -3365,11 +3381,16 @@ static int run_multidevice(int argc, char *argv[], const std::vector<char> &hw_a
     multidevice::Options options;
     options.max_devices = multidevice_limit;
     options.port = tcp[1];
+    options.bind_address = bind_address;
     for (int i = 0; i < argc; i++) options.arguments.push_back(argv[i]);
     // Resolve identity once, including random MAC and hostname suffix. All
     // workers answer for the same advertised receiver and pairing public key.
     options.arguments.insert(options.arguments.end(),
         {"-n", server_name, "-nh", "-m", mac_address});
+    // Keep media on the parent's chosen address even if the config changes.
+    if (!bind_address.empty()) {
+        options.arguments.insert(options.arguments.end(), {"-bind", bind_address});
+    }
     multidevice::Supervisor supervisor(options, [](const multidevice::Event &event) {
         LOGI("Multi-device %s: session=%s peer=%s device=%s name=%s model=%s",
              event.type.c_str(), event.session_id.c_str(), event.peer.c_str(),
@@ -3420,6 +3441,56 @@ static int run_multidevice(int argc, char *argv[], const std::vector<char> &hw_a
     return status;
 }
 #endif
+
+// Resolve once before creating any listeners or worker processes. An unavailable
+// address is an error, never a reason to fall back to wildcard binding.
+static void configure_bind_address() {
+    if (bind_target.empty()) return;
+#if defined(_WIN32) || !defined(EXTERNAL_DNS_SD)
+    fprintf(stderr, "-bind requires macOS/Linux with external Bonjour/Avahi DNS-SD (build with -DUSE_DNS_SD=1)\n");
+    exit(1);
+#else
+    if (peer_to_peer) {
+        fprintf(stderr, "-bind cannot be combined with peer-to-peer/AWDL discovery\n");
+        exit(1);
+    }
+    struct ifaddrs *interfaces = nullptr;
+    if (getifaddrs(&interfaces)) {
+        perror("getifaddrs");
+        exit(1);
+    }
+    std::string interface_name;
+    for (auto item = interfaces; item; item = item->ifa_next) {
+        if (!item->ifa_addr || item->ifa_addr->sa_family != AF_INET || !(item->ifa_flags & IFF_UP)) continue;
+        char address[INET_ADDRSTRLEN];
+        auto ipv4 = reinterpret_cast<struct sockaddr_in *>(item->ifa_addr);
+        if (!inet_ntop(AF_INET, &ipv4->sin_addr, address, sizeof(address))) continue;
+        if (bind_target != address && bind_target != item->ifa_name) continue;
+        if (!bind_address.empty() && (bind_address != address || interface_name != item->ifa_name)) {
+            freeifaddrs(interfaces);
+            fprintf(stderr, "-bind is ambiguous; specify a unique local IPv4 address\n");
+            exit(1);
+        }
+        bind_address = address;
+        interface_name = item->ifa_name;
+    }
+    freeifaddrs(interfaces);
+    bind_interface_index = interface_name.empty() ? 0 : if_nametoindex(interface_name.c_str());
+    if (bind_address.empty() || !bind_interface_index) {
+        fprintf(stderr, "-bind %s is not an IPv4 address/interface on this host that is up\n", bind_target.c_str());
+        exit(1);
+    }
+    bool worker = false;
+#ifdef ENABLE_MULTIDEVICE
+    worker = multidevice::worker_enabled();
+#endif
+    // Only the private worker control listener uses loopback. Negotiated video,
+    // audio and timing ports must remain directly reachable from the phone.
+    if (netutils_set_bind_address(bind_address.c_str(), worker)) exit(1);
+    LOGI("AirPlay bound to %s on %s (interface %u); IPv4 only",
+         bind_address.c_str(), interface_name.c_str(), bind_interface_index);
+#endif
+}
 
 static void read_config_file(const char * filename, const char * uxplay_name) {
     std::string config_file = filename;
@@ -3589,6 +3660,8 @@ int main (int argc, char *argv[]) {
         read_config_file(config_file.c_str(), argv[0]);
     }
     parse_arguments (argc, argv);
+
+    configure_bind_address();
 
 #if !defined(__APPLE__) || !defined(UXPLAY_HAVE_APPLE_P2P)
     if (peer_to_peer) {

@@ -44,6 +44,7 @@ typedef struct dnssd_s {
 
     uint32_t features1;
     uint32_t features2;
+    uint32_t interface_index; /* 0: all interfaces (default) */
 
     unsigned char pin_pw;
     void *dnssd_private;

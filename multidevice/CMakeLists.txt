@@ -14,4 +14,7 @@ if (BUILD_MULTIDEVICE_TESTS)
     $<TARGET_FILE:multidevice_test_harness>
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/fake_worker.py)
   set_tests_properties(multidevice_transport PROPERTIES TIMEOUT 90 ENVIRONMENT "G_DEBUG=fatal-warnings")
+  add_executable(netutils_binding_test tests/netutils_binding.c)
+  target_link_libraries(netutils_binding_test airplay)
+  add_test(NAME netutils_binding COMMAND netutils_binding_test)
 endif()

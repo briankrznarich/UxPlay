@@ -298,7 +298,23 @@ bool Supervisor::start(std::string &message) {
     }
     impl->service = g_socket_service_new();
     GError *error = NULL;
-    if (impl->options.port) {
+    if (!impl->options.bind_address.empty()) {
+        GInetAddress *address = g_inet_address_new_from_string(impl->options.bind_address.c_str());
+        if (!address || g_inet_address_get_family(address) != G_SOCKET_FAMILY_IPV4) {
+            if (address) g_object_unref(address);
+            message = "Receiver bind address must be IPv4";
+            return false;
+        }
+        GSocketAddress *endpoint = g_inet_socket_address_new(address, impl->options.port);
+        GSocketAddress *bound = NULL;
+        if (g_socket_listener_add_address(G_SOCKET_LISTENER(impl->service), endpoint,
+                G_SOCKET_TYPE_STREAM, G_SOCKET_PROTOCOL_TCP, NULL, &bound, &error)) {
+            impl->listen_port = g_inet_socket_address_get_port(G_INET_SOCKET_ADDRESS(bound));
+            g_object_unref(bound);
+        }
+        g_object_unref(endpoint);
+        g_object_unref(address);
+    } else if (impl->options.port) {
         if (g_socket_listener_add_inet_port(G_SOCKET_LISTENER(impl->service), impl->options.port, NULL, &error)) {
             impl->listen_port = impl->options.port;
         }

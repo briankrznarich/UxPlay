@@ -23,6 +23,7 @@ struct Options {
     unsigned int max_devices = 8;
     unsigned int idle_seconds = 30;
     unsigned short port = 0;
+    std::string bind_address; // Empty: original dual-stack wildcard listener.
 };
 
 // Use the default GLib main context on one thread for all methods/callbacks.

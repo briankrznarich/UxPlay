@@ -269,7 +269,7 @@ dnssd_register_raop(dnssd_t *dnssd_public, unsigned short port)
     assert(dnssd_public->dnssd_private);
     dnssd_private_t *dnssd = (dnssd_private_t *) dnssd_public->dnssd_private;
     DNSServiceFlags flags = 0;
-    uint32_t interface_index = 0;
+    uint32_t interface_index = dnssd_public->interface_index;
 
     if (dnssd->raop_service) {
         dnssd->DNSServiceRefDeallocate(dnssd->raop_service);
@@ -368,7 +368,7 @@ dnssd_register_airplay(dnssd_t *dnssd_public, unsigned short port)
     assert(dnssd_public->dnssd_private);
     dnssd_private_t *dnssd = (dnssd_private_t *) dnssd_public->dnssd_private;    
     DNSServiceFlags flags = 0;
-    uint32_t interface_index = 0;
+    uint32_t interface_index = dnssd_public->interface_index;
 
     if (dnssd->airplay_service) {
         dnssd->DNSServiceRefDeallocate(dnssd->airplay_service);

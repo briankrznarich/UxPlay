@@ -40,6 +40,19 @@ cmake -S . -B build/single -DENABLE_MULTIDEVICE=OFF
 cmake --build build/single -j 6
 ```
 
+### IPv4 on a selected interface
+
+Add `-bind en0` (macOS Wi-Fi), `-bind eth0` (for example on Linux), or a local
+IPv4 address such as `-bind 192.168.1.10`. This binds the AirPlay listener and
+negotiated video/audio/timing ports to that IPv4 address, disables IPv6 listeners,
+and advertises Bonjour only on its interface. Worker control stays on loopback.
+It also works without `-multi`; outgoing connections keep normal OS routing.
+
+This requires external Bonjour/Avahi DNS-SD (`-DUSE_DNS_SD=1`, already the macOS
+default). An unavailable/ambiguous address or `-p2p` combination fails at startup.
+Without `-bind`, the original dual-stack behavior is unchanged. If the interface's
+IPv4 address changes, restart UxPlay to select the new address.
+
 ## Architecture and orchestration boundary
 
 ```text
@@ -182,6 +195,18 @@ python3 multidevice/tests/test_receiver.py build/uxplay
 python3 multidevice/tests/test_receiver.py build/uxplay --single
 python3 multidevice/tests/test_receiver.py build/single/uxplay --single
 ```
+
+To check `-bind` with actual receiver sockets and Bonjour on a local LAN address:
+
+```sh
+./build/multidevice/netutils_binding_test 192.168.1.10
+python3 multidevice/tests/test_network_binding.py build/uxplay 192.168.1.10 en0
+python3 multidevice/tests/test_network_binding.py build/uxplay 192.168.1.10 en0 --single
+```
+
+The socket helper test checks video TCP, audio/timing UDP and the private worker
+control address. The receiver smoke test checks IPv4 access, IPv6/other-address
+rejection and (on macOS) the actual Bonjour interface. It does not stream video.
 
 For memory-safety checks of the new supervisor:
 
