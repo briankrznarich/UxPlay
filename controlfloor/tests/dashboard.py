@@ -206,7 +206,7 @@ async def main(binary, demo=False):
                 assert not calls,'Persisted disabled keyboard must not start automation'
                 await control('settings',label='<b>Desk 1</b>')
                 await control('settings',expected=400,autoConnect='yes')
-                await control('mouse8')
+                await control('run-shortcut')
                 await until(lambda:any(a=='mouseUp' for a,_ in calls))
                 await asyncio.sleep(.3)
                 assert [a for a,_ in calls]==['mouseDown','mouseUp'],calls
@@ -329,7 +329,7 @@ async def main(binary, demo=False):
                 new=await until(discovered);assert new['autoConnect']
                 inventory.remove('keyboard-new');inventory.remove(host)
                 await until(lambda:matches(present=False,displayPhase='offline'))
-                await control('mouse8',expected=409)
+                await control('run-shortcut',expected=409)
                 print('PASS reset is durable, newly discovered keyboards default ON, missing keyboards remain listed and cannot receive input')
         except BaseException:
             if not demo:

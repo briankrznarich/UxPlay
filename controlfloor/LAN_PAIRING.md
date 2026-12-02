@@ -1,5 +1,13 @@
 # LAN shortcut pairing and startup
 
+> **Current default: hardware controller on port 7392.** Follow
+> [Hardware-controller input and IP pairing](HARDWARE_CONTROLLER.md) for the new
+> flow: controller-owned Safari/IP pairing and calibration, manual AirPlay,
+> then About OCR and server admission. The startup/replay/calibration instructions
+> below describe the retained **legacy iphone-use backend**, selected explicitly
+> with `--controlfloor-mouse-url http://127.0.0.1:7390`. The LAN interface and
+> shortcut HTTP protocol sections still apply to both backends.
+
 This mode adds automatic keyboard → IPv4 → AirPlay → serial-number binding to
 UxPlay's ControlFloor branch. It is opt-in; the existing manual marker/About OCR
 workflow remains available without `--controlfloor-lan`.
@@ -45,15 +53,15 @@ Build and launch from the repository root (adjust the credential path as needed)
 ```sh
 cmake --build build/controlfloor -j 8
 ./build/controlfloor/uxplay -multi 4 \
-  --controlfloor-lan \
+  --controlfloor-lan --controlfloor-mouse-url http://127.0.0.1:7390 \
   --controlfloor-config /Users/briank/git/UxPlay/build-cf/test-provider.json \
   --controlfloor-insecure \
   --controlfloor-shortcut-file /Users/briank/git/cfa/shortcuts/build/ControlFloorLAN.shortcut \
   -n "ControlFloor AirPlay" -nh -vsync no
 ```
 
-`--controlfloor-lan` enables the provider, automatic pairing, and the default
-helper `http://127.0.0.1:7390`. Override the helper with
+`--controlfloor-lan` enables the provider and coordinator. The default is now
+`http://127.0.0.1:7392`; the legacy example above explicitly selects iphone-use. Override it with
 `--controlfloor-mouse-url URL`. It requires `-multi`, even for one phone.
 `--controlfloor-shortcut-port N` overrides 9876; rebuild the shortcut's baked-in
 URL to match. `--controlfloor-shortcut-file FILE` is optional; when supplied,

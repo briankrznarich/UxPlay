@@ -1,5 +1,10 @@
 # ControlFloor provider with OCR identification
 
+**Input now defaults to the BT/USB hardware controller on port 7392.** See
+[the current setup and pairing flow](HARDWARE_CONTROLLER.md). Controller-managed
+devices skip UxPlay calibration and resume at About OCR when their IP matches
+an AirPlay connection, in either arrival order.
+
 This branch combines the multi-device receiver with the existing ControlFloor
 JPEG, PCM audio and keyboard/mouse adapter. Each AirPlay worker keeps its normal local
 video/audio playback and runs an independent identification gate. No ControlFloor
@@ -182,7 +187,9 @@ held lock. Use a common log directory for workers/instances that should coordina
 
 ## Input: deliberately still a one-helper PoC
 
-`--controlfloor-mouse` uses `http://127.0.0.1:7390`.
+`--controlfloor-mouse` uses `http://127.0.0.1:7392`.
+The following iphone-use-specific details apply when explicitly selecting its
+legacy endpoint (`--controlfloor-mouse-url http://127.0.0.1:7390`).
 `--controlfloor-mouse-url URL` enables input at another iphone-use endpoint.
 The adapter requires exactly one Bluetooth device in that helper's inventory and
 uses its current profile without calibration. Supported commands are
@@ -383,25 +390,30 @@ the capture renderer is available.
 The LAN listener also serves a keyboard dashboard at `http://127.0.0.1:9876/`
 by default. With `-rc uxplay-lan.conf` selecting `bind 192.168.1.13`, use
 `http://192.168.1.13:9876/` instead. See [LAN binding](../MULTIDEVICE.md#choose-one-lan-addressinterface).
-Its compact table lists known keyboards, pairing stages and live connection state, with manual
-Mouse 8, Pair Keyboard, Start Screen Mirroring, Reset & pause and auto-connect
-controls. Selecting an action executes it immediately; options/events expand under
-the row. Unpaired AirPlay connections appear in a table above the inventory,
-with an independent Disconnect client button. Resetting a keyboard preserves
-AirPlay; subsequent pairing reuses a same-IP stream and requests About with
-Mouse 8 instead of running the mirroring replay.
-Preferences and remembered IP/identity survive restarts in
-`log/keyboards.sqlite3`; override with `--controlfloor-keyboard-db FILE`.
-SQLite development headers/libraries are required (`libsqlite3-dev` on Debian/
-Ubuntu; supplied by the macOS SDK). See the dashboard section of
-[LAN_PAIRING.md](LAN_PAIRING.md) for precise reset/resume behavior.
+Its compact table lists controller IDs, current IPs, pairing stages and server
+connection state. With the hardware controller, actions include Run Shortcut,
+Resume device identification, Use connected AirPlay, Reset & pause, and auto-connect.
+Actions run immediately; options/events expand under the row. Unpaired AirPlay
+connections appear above the inventory with an independent Disconnect client button.
+Reset pauses UxPlay without unbinding the hardware controller or disconnecting AirPlay.
+Preferences and last-read identity persist in `log/keyboards.sqlite3`; override
+with `--controlfloor-keyboard-db FILE`. Live IP authority always comes from the
+controller's current inventory, not this database.
 
 Use `--controlfloor-lan` with `-multi` to enable the IPv4 shortcut server and
-per-keyboard startup coordinator. This mode replaces manual marker entry with a
-typed-token callback, matches AirPlay by source IPv4, and gates About OCR and
-ControlFloor admission on the startup sequence. The mirroring replay must finish
-by pressing Mouse 8. See [LAN_PAIRING.md](LAN_PAIRING.md) for setup, commands,
-under-the-hood sequencing, timeout behavior and tests.
+per-controller coordinator. The default hardware service owns Safari/IP pairing
+and mouse calibration. Once a ready controller and an AirPlay stream share an IP,
+UxPlay sends Mouse 3 through `/clickMouseButton` to request
+About, OCRs the identity, sends the controller’s Home recipe,
+and connects to ControlFloor. If no shortcut fetch arrives within ten seconds,
+it instead connects as `unconfigured-[ip]` with video/input and no OCR identity.
+Neither a typed pairing token, UxPlay calibration,
+nor a mirroring replay is used. See [current setup](HARDWARE_CONTROLLER.md).
+
+The retained iphone-use backend can be selected explicitly at port 7390. Its
+older typed-token/replay/calibration sequence is documented in
+[LAN_PAIRING.md](LAN_PAIRING.md). SQLite development headers remain required
+(`libsqlite3-dev` on Debian/Ubuntu; supplied by the macOS SDK).
 
 ## Implementation boundaries
 
@@ -476,7 +488,7 @@ keyboard/About identification, distinct server devices, orientation changes,
 viewer video control, and disconnect/reconnect. Mock tests do not validate
 AirPlay encryption, phone UI behavior or real-time playback performance.
 
-LAN keyboards run [web mouse calibration](MOUSE_CALIBRATION.md):
+Legacy iphone-use LAN keyboards run [web mouse calibration](MOUSE_CALIBRATION.md):
 after hardware identification and before ControlFloor registration. The LAN shortcut
 opens a Safari canvas, detects an existing profile or runs a full measured sweep,
 then validates and activates it through the hardware-server API. Manual actions

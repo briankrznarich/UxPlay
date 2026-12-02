@@ -2,6 +2,7 @@
 #include "pairing.h"
 #include <cmath>
 #include "mouse_input.h"
+#include "input_inventory.h"
 #include "keyboard_store.h"
 #include "dashboard_asset.h"
 #include "calibration_asset.h"
@@ -64,8 +65,8 @@ J http(const std::string &url) {
     ix::HttpClient client; auto request = client.createRequest();
     request->connectTimeout = 1; request->transferTimeout = 2; request->followRedirects = false;
     auto response = client.get(url, request);
-    if (response->statusCode != 200 || response->body.size() > 1024*1024)
-        throw std::runtime_error("iphone-use inventory HTTP " + std::to_string(response->statusCode));
+    if (response->statusCode != 200 || response->body.size() > 16*1024*1024)
+        throw std::runtime_error("Input controller inventory HTTP " + std::to_string(response->statusCode));
     J value = J::parse(response->body);
     if (!value.is_object() || value.contains("error")) throw std::runtime_error("Invalid helper inventory");
     return value;
@@ -167,6 +168,9 @@ struct PairingCoordinator::Impl {
         double savedAt = 0;
         bool replayRequested = false, calibrationForAdmission = false;
         bool recoveryNext = false;
+        bool controller = false, controllerReady = false, unconfigured = false;
+        double shortcutProbeDeadline = 0;
+        std::string controllerIP, controllerPhase, controllerError, provider;
         bool present = false, initialReport = false, fetched = false, reported = false, replayDone = false;
         double due = 0, deadline = 0, started = 0, armDeadline = 0;
         unsigned long replayProbe = 0;
@@ -194,6 +198,7 @@ struct PairingCoordinator::Impl {
     std::set<std::string> retiredWorkers;
     std::string artifact, mutationToken = uuid(), inventoryError;
     int64_t inventoryAt = 0;
+    bool externalPairing = false;
     // Coordinator-wide, monotonic and ephemeral. Only serving an actual pairing
     // prompt to an unbound peer arms typing; inventory/UI/paired requests do not.
     double lastPairingPromptAt = -1;
@@ -258,7 +263,8 @@ struct PairingCoordinator::Impl {
     void state(Keyboard &k) {
         if (k.worker.empty()) return;
         output(k.worker, {{"type","binding"}, {"connection",k.connection}, {"token",k.token},
-            {"keyboard",k.host}, {"about",k.phase=="reading-about" || k.phase=="going-home" || k.phase=="live" || k.phase=="shortcut" || k.phase=="calibration-complete" || (k.phase=="calibration" && k.calibrationForAdmission)}, {"admit",k.phase == "live" || k.phase == "shortcut"},
+            {"keyboard",k.host}, {"unconfigured",k.unconfigured}, {"peer",k.ip},
+            {"about",!k.unconfigured && (k.phase=="reading-about" || k.phase=="going-home" || k.phase=="live" || k.phase=="shortcut" || k.phase=="calibration-complete" || (k.phase=="calibration" && k.calibrationForAdmission))}, {"admit",k.phase == "live" || k.phase == "shortcut"},
             {"input",k.input.state()}});
     }
     Keyboard *byIP(const std::string &ip) {
@@ -295,6 +301,7 @@ struct PairingCoordinator::Impl {
         k.pendingManual.clear();
         k.phase = "failed"; k.due = now() + opt.retryDelay;
         k.ip.clear(); k.worker.clear(); k.requestId.clear(); k.remoteShortcut = nullptr;
+        k.unconfigured=false; k.shortcutProbeDeadline=0;
         wake.notify_all();
     }
     void task(Keyboard &k, const std::string &op, const std::string &action, const J &args = J::object(), const J &original = nullptr) {
@@ -321,6 +328,22 @@ struct PairingCoordinator::Impl {
         return true;
     }
     void begin(Keyboard &k) {
+        if (k.controller) {
+            if (!k.controllerReady || k.controllerIP.empty()) {
+                k.operation="Waiting for controller IP binding and calibration"; return;
+            }
+            if (!acquire(k)) return;
+            if (k.ip.empty()) {
+                k.ip=k.controllerIP; k.lastIP=k.ip; k.token=uuid();
+                k.unconfigured=false; k.shortcutProbeDeadline=0;
+                k.initialReport=true; k.identity=J::object(); k.expectedSerial.clear();
+                k.error.clear(); k.phase="paired";
+                log(k,"controller-ip-bound",{{"provider",k.provider}}); save(k);
+            }
+            if (bindExisting(k)) startMirroring(k);
+            else k.operation="IP bound; start Screen Mirroring on the phone";
+            return;
+        }
         if (!acquire(k)) return;
         k.token = freshToken(); k.started = now(); k.expectedSerial.clear(); k.calibrationForAdmission=false;
         k.operation = "Pairing keyboard";
@@ -339,7 +362,7 @@ struct PairingCoordinator::Impl {
             task(k,"startup-home-first","simulateHomeButton");
         } else {
             k.operation="Opening shortcut with Mouse 8 (no Home keys)";
-            task(k,"startup-click","clickMouseButton",{{"button",8}});
+            task(k,"startup-click","_runShortcut");
         }
     }
     void completed(Keyboard &k, MouseInput::Result &r) {
@@ -378,8 +401,8 @@ struct PairingCoordinator::Impl {
             return;
         }
         if (work.operation == "manual-click") {
-            k.operation = r.error.empty() ? "Mouse 8 clicked" : "Mouse 8 failed";
-            k.error = r.error; log(k,"manual-mouse-8",r.error.empty() ? r.value : J(r.error));
+            k.operation = r.error.empty() ? "Shortcut trigger sent" : "Shortcut trigger failed";
+            k.error = r.error; log(k,"manual-shortcut-trigger",r.error.empty() ? r.value : J(r.error));
             return;
         }
         if (work.operation == "remote") { result(k,work.request,r.value,r.error); return; }
@@ -411,14 +434,17 @@ struct PairingCoordinator::Impl {
             for (const auto &entry : keyboards) {
                 const auto &other=*entry.second;
                 if (&other!=&k && controlfloorActive(other) &&
-                    other.identity.value("serialNumber","")==k.identity.value("serialNumber","")) {
+                    !k.identity.value("serialNumber","").empty() && other.identity.value("serialNumber","")==k.identity.value("serialNumber","")) {
                     fail(k,"Serial number already belongs to another live keyboard"); return;
                 }
             }
             k.phase = "live"; k.operation="Waiting for ControlFloor";
             k.lastIdentity=k.identity; save(k); log(k,"live",k.identity); state(k);
         } else if (work.operation == "shortcut-click") log(k,"shortcut-triggered");
-        else if (work.operation == "about-click") log(k,"about-shortcut-triggered");
+        else if (work.operation == "about-click") {
+            k.shortcutProbeDeadline=now()+opt.shortcutProbeTimeout;
+            log(k,"about-shortcut-triggered");
+        }
     }
     bool quiescent(const Keyboard &k) const {
         return k.phase=="idle" || k.phase=="failed" || k.phase=="remembered" || k.phase=="paired" || k.phase=="calibration-required";
@@ -441,6 +467,10 @@ struct PairingCoordinator::Impl {
         state(k); return true;
     }
     void startMirroring(Keyboard &k) {
+        if (k.controller && !bindExisting(k)) {
+            k.phase="paired"; k.operation="IP bound; start Screen Mirroring on the phone";
+            return; // The hardware controller has no capture/replay API.
+        }
         if (k.ip.empty()) {
             if (k.lastIP.empty()) throw std::runtime_error("Pair the keyboard to learn its IP first");
             if (auto other=byIP(k.lastIP)) if (other!=&k) throw std::runtime_error("Saved IP belongs to another active keyboard");
@@ -454,7 +484,7 @@ struct PairingCoordinator::Impl {
             k.phase="waiting-for-about"; k.operation="Reusing AirPlay; requesting About screen";
             log(k,"airplay-reused",{{"worker",k.worker},{"connection",k.connection}});
             state(k);
-            task(k,"about-click","clickMouseButton",{{"button",8}});
+            task(k,"about-click","_runShortcut");
             return;
         }
         k.phase="starting-replay"; k.replayRequested=true; k.replayDone=false; k.replayProbe=0;
@@ -483,6 +513,7 @@ struct PairingCoordinator::Impl {
             (worker->second.progress.value("providerConnected",false) || worker->second.progress.value("providerTransportOpen",false));
     }
     void startCalibration(Keyboard &k, bool force, bool admitAfter = false) {
+        if (k.controller) throw std::runtime_error("Calibrate in the hardware controller dashboard");
         if (controlfloorActive(k)) throw std::runtime_error("Disconnect ControlFloor before calibrating the mouse");
         k.calibrationForAdmission=admitAfter || k.phase=="calibration-required";
         k.calibrationReturnPhase=k.calibrationForAdmission ? "calibration-required" : k.phase;
@@ -493,7 +524,7 @@ struct PairingCoordinator::Impl {
         command(k,{{"command","open-url"},{"url",k.calibration["url"]}});
         k.phase="calibration"; k.operation="Mouse calibration: opening Safari";
         log(k,"mouse-calibration-started",{{"force",force},{"session",k.calibration["session"]}});
-        task(k,"calibration-launch","clickMouseButton",{{"button",8}});
+        task(k,"calibration-launch","_runShortcut");
     }
     void reset(Keyboard &k, bool forget) {
         std::string oldIP=k.ip;
@@ -511,15 +542,23 @@ struct PairingCoordinator::Impl {
         MouseInput::Result r;
         while (k.input.take(r)) completed(k,r);
         auto input = k.input.state();
-        bool ready = k.present && input.value("keyboardAvailable",false) && input.value("available",false);
+        bool ready = k.present && (!k.controller || k.controllerReady) && input.value("keyboardAvailable",false) && input.value("available",false);
         std::string captureState = input.value("mouse",J::object()).value("capture",J::object()).value("state","");
         bool free = ready && k.work.empty() && k.input.idle() && captureState != "replaying" && captureState != "recording";
         if (!k.pendingManual.empty() && free) {
             std::string action=k.pendingManual; k.pendingManual.clear();
             if (action=="pair") { k.continueAfterPair=false; begin(k); }
-            else if (action=="mirror") startMirroring(k);
+            else if (action=="mirror") { if (k.controller) begin(k); else startMirroring(k); }
             else if (action=="calibrate" || action=="calibrate-new") startCalibration(k,action=="calibrate-new");
-            else if (action=="mouse8") task(k,"manual-click","clickMouseButton",{{"button",8}});
+            else if (action=="run-shortcut" || action=="mouse8") task(k,"manual-click","_runShortcut");
+            return;
+        }
+        if (k.controller && quiescent(k)) {
+            if (((k.autoConnect && !k.manualHold) || k.phase=="paired") && free && now()>=k.due) begin(k);
+            if (k.ip.empty()) k.operation = !k.controllerError.empty() ? k.controllerError :
+                k.controllerIP.empty() ? "Unpaired: bind IP in the hardware controller" :
+                !k.controllerReady ? "Waiting for controller calibration/readiness" :
+                !k.autoConnect || k.manualHold ? "Auto-connect paused" : "Waiting for input adapter";
             return;
         }
         if (k.phase=="calibration-complete" && now()>=k.due) {
@@ -576,7 +615,7 @@ struct PairingCoordinator::Impl {
         }
         if (k.phase=="shortcut-launch-delay" && now()>=k.due) {
             k.phase="starting"; k.operation="Opening shortcut with Mouse 8";
-            task(k,"startup-click","clickMouseButton",{{"button",8}});
+            task(k,"startup-click","_runShortcut");
         }
         if (k.phase == "prompt-delay" && now() >= k.due) {
             if (lastPairingPromptAt < 0 || now()-lastPairingPromptAt > opt.pairingArmWindow) {
@@ -605,6 +644,14 @@ struct PairingCoordinator::Impl {
                 log(k,"about-ocr-enabled");
             }
         }
+        if (k.controller && k.phase=="waiting-for-about" && !k.fetched &&
+            k.shortcutProbeDeadline>0 && now()>=k.shortcutProbeDeadline && k.work.empty() && k.input.idle()) {
+            k.unconfigured=true; k.requestId.clear(); k.command.clear();
+            k.identity=J::object(); k.lastIdentity=J::object(); k.expectedSerial.clear();
+            k.phase="live"; k.operation="No shortcut detected; connecting with temporary IP identity";
+            log(k,"unconfigured-admitted",{{"udid","unconfigured-"+k.ip},{"probeSeconds",opt.shortcutProbeTimeout}});
+            state(k); return;
+        }
         if (k.phase=="waiting-for-about" && k.reported && k.work.empty() && k.input.idle()) {
             k.phase="reading-about"; k.deadline=now()+opt.timeout;
             log(k,"about-ocr-enabled"); state(k);
@@ -626,27 +673,72 @@ struct PairingCoordinator::Impl {
                 k.expectedSerial.clear();
                 k.lastIdentity=k.identity; save(k);
                 log(k,"device-identified",k.identity);
-                startCalibration(k,false,true); state(k);
+                if (k.controller) {
+                    k.phase="going-home"; k.operation="Identity read; finishing setup";
+                    task(k,"home","simulateHomeButton");
+                } else startCalibration(k,false,true);
+                state(k);
             }
         }
     }
     void inventory() {
-        J list = http(opt.helper+"/devices").at("bluetoothHosts");
+        J value = http(opt.helper+"/devices");
+        bool controller = controllerInventory(value);
+        J list = value.at(controller ? "devices" : "bluetoothHosts");
         if (!list.is_array() || list.size()>256) throw std::runtime_error("Invalid or oversized keyboard inventory");
-        std::lock_guard<std::mutex> lock(mutex);
-        inventoryAt=g_get_real_time()/1000; inventoryError.clear();
-        for (auto &entry : keyboards) entry.second->present = false;
+        // Validate first, then publish one snapshot. Ambiguous IPs never select
+        // an arbitrary keyboard, regardless of inventory order.
+        std::map<std::string,unsigned> claims;
+        std::set<std::string> ids;
         for (const auto &entry : list) {
-            std::string host = entry.value("bluetoothHost", "");
-            if (host.empty() || host.size()>128) continue;
+            auto id=inputID(entry,controller);
+            if (id.empty() || id.size()>128 || !ids.insert(id).second)
+                throw std::runtime_error("Missing, duplicate or oversized controller ID");
+            if (controller && entry.value("online",false) && entry.value("bound",false)) {
+                auto ip=entry.value("ip","");
+                if (ipv4(ip)) ++claims[ip];
+            }
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        externalPairing=controller;
+        inventoryAt=g_get_real_time()/1000; inventoryError.clear();
+        for (auto &entry : keyboards) { entry.second->present = false; entry.second->controller = controller; }
+        for (const auto &entry : list) {
+            std::string host = inputID(entry,controller);
             if (!keyboards.count(host)) {
                 if (keyboards.size()>=256) continue;
                 auto k = std::unique_ptr<Keyboard>(new Keyboard); k->host=host;
                 k->metadata=J::object(); keyboards[host]=std::move(k);
             }
-            auto &k=*keyboards[host]; k.present=true; k.lastSeen=g_get_real_time()/1000;
+            auto &k=*keyboards[host]; k.controller=controller;
+            k.present=!controller || entry.value("online",false);
+            if (k.present) k.lastSeen=g_get_real_time()/1000;
+            if (controller) {
+                std::string ip=entry.value("ip","");
+                k.provider=entry.value("provider",""); k.controllerPhase=entry.value("phase","");
+                k.metadata["pairingStage"]=entry.value("pairingStage","");
+                k.metadata["calibrated"]=entry.value("calibrated",false);
+                k.controllerError=entry.value("error","");
+                bool bound=k.present && entry.value("bound",false) && ipv4(ip);
+                if (bound && claims[ip]!=1) { bound=false; k.controllerError="Conflicting controller IP bindings"; }
+                if (!bound) ip.clear();
+                k.controllerReady=bound && entry.value("calibrated",false) && entry.value("ready",false) && !entry.value("calibrating",false);
+                if (!k.ip.empty() && (k.ip!=ip || !k.controllerReady))
+                    fail(k,"Controller IP binding or readiness changed; rediscovery required");
+                if (k.controllerIP!=ip) {
+                    k.controllerIP=ip; k.due=0;
+                    log(k,"controller-binding-updated",{{"ip",ip},{"ready",k.controllerReady}});
+                }
+            }
             if (!k.adapterStarted) { k.input.start(opt.helper,host); k.adapterStarted=true; }
             if (!k.savedAt || now()-k.savedAt>30) save(k);
+        }
+        for (auto &entry : keyboards) {
+            auto &k=*entry.second;
+            if (k.controller && !k.present) {
+                k.controllerIP.clear(); k.controllerReady=false;
+                if (!k.ip.empty()) fail(k,"Input controller disappeared");
+            }
         }
     }
     void run() {
@@ -657,7 +749,13 @@ struct PairingCoordinator::Impl {
                 catch (const std::exception &e) {
                     std::lock_guard<std::mutex> lock(mutex);
                     inventoryError=e.what();
-                    for (auto &entry : keyboards) entry.second->present=false;
+                    for (auto &entry : keyboards) {
+                        auto &k=*entry.second; k.present=false;
+                        if (k.controller) {
+                            k.controllerIP.clear(); k.controllerReady=false;
+                            if (!k.ip.empty()) fail(k,"Input controller inventory unavailable");
+                        }
+                    }
                     fprintf(stderr,"ControlFloor pairing inventory: %s\n",e.what());
                 }
                 probe=now()+1;
@@ -703,6 +801,7 @@ struct PairingCoordinator::Impl {
             if (known.lastIP==ip && !known.autoConnect && quiescent(known) && known.pendingManual!="pair")
                 return response({{"command","ping"},{"requestId",""}});
         }
+        if (externalPairing) return response({{"command","ping"},{"requestId",""}});
         auto found=bootstrap.find(ip);
         if (found!=bootstrap.end() && now()-found->second.at <= opt.retryDelay) {
             if (!found->second.fetched) {
@@ -772,7 +871,7 @@ struct PairingCoordinator::Impl {
         for (const auto &entry : keyboards) {
             auto &k=*entry.second;
             J input=k.input.state();
-            bool ready=k.present && input.value("keyboardAvailable",false) && input.value("available",false);
+            bool ready=k.present && (!k.controller || k.controllerReady) && input.value("keyboardAvailable",false) && input.value("available",false);
             std::string capture=input.value("mouse",J::object()).value("capture",J::object()).value("state","");
             bool free=k.work.empty() && k.input.idle() && k.pendingManual.empty() && capture!="recording" && capture!="replaying";
             bool controllable=ready && free && (quiescent(k) || k.phase=="live");
@@ -784,19 +883,25 @@ struct PairingCoordinator::Impl {
             }
             std::string display=k.phase;
             if (k.phase=="live") display=cf ? "connected-to-controlfloor" : "connecting-to-controlfloor";
+            if (k.controller && quiescent(k) && k.phase!="failed") {
+                if (!k.autoConnect || k.manualHold) display="paused";
+                else if (k.controllerIP.empty()) display="controller-unpaired";
+                else if (!k.controllerReady) display="controller-calibration";
+                else display="controller-airplay";
+            }
             if (!k.present) display="offline";
-            rows.push_back({{"id",k.host},{"source","iphone-use"},{"label",k.label},{"present",k.present},
+            rows.push_back({{"id",k.host},{"source",k.controller ? k.provider : "iphone-use"},{"controllerManaged",k.controller},{"controllerPhase",k.controllerPhase},{"unconfigured",k.unconfigured},{"ephemeralID",k.unconfigured && !k.ip.empty() ? "unconfigured-"+k.ip : ""},{"label",k.label},{"present",k.present},
                 {"autoConnect",k.autoConnect},{"manualHold",k.manualHold},{"phase",k.phase},{"displayPhase",display},
-                {"pairingCode",k.token},{"ip",k.ip},{"savedIP",k.lastIP},{"bindingVerified",!k.ip.empty() && k.initialReport && k.expectedSerial.empty()},
-                {"identity",k.lastIdentity},{"metadata",k.metadata},{"lastSeen",k.lastSeen},{"error",k.error},
+                {"pairingCode",k.controller ? "" : k.token},{"ip",k.controller ? k.controllerIP : k.ip},{"savedIP",k.controller ? "" : k.lastIP},{"bindingVerified",k.controller ? !k.controllerIP.empty() : !k.ip.empty() && k.initialReport && k.expectedSerial.empty()},
+                {"identity",k.lastIdentity},{"metadata",k.metadata},{"lastSeen",k.lastSeen},{"error",k.controller && !k.controllerError.empty() ? k.controllerError : k.error},
                 {"calibration",k.calibration},{"operation",k.operation},{"pendingAction",k.pendingManual},{"inputReady",ready},{"captureState",capture},
                 {"airplayConnected",!k.worker.empty()},{"providerConnected",cf},{"providerTransportOpen",transport},
                 {"retryIn",k.autoConnect && !k.manualHold && k.phase=="failed" ? std::max(0.0,k.due-now()) : 0},
-                {"actions",{{"mouse8",controllable},{"pair",controllable},
-                    {"calibrate",controllable && !controlfloorActive(k) && !k.ip.empty() && k.initialReport},
-                    {"calibrate-new",controllable && !controlfloorActive(k) && !k.ip.empty() && k.initialReport},
+                {"actions",{{"run-shortcut",controllable},{"mouse8",controllable},{"pair",controllable && (!k.controller || !k.controllerIP.empty())},
+                    {"calibrate",!k.controller && controllable && !controlfloorActive(k) && !k.ip.empty() && k.initialReport},
+                    {"calibrate-new",!k.controller && controllable && !controlfloorActive(k) && !k.ip.empty() && k.initialReport},
                     {"cancel-calibration",k.phase=="calibration"},
-                    {"mirror",controllable && quiescent(k) && (!k.ip.empty() || !k.lastIP.empty())},{"reset",true},{"resume",true}}},
+                    {"mirror",controllable && quiescent(k) && (!k.ip.empty() || (k.controller ? !k.controllerIP.empty() : !k.lastIP.empty()))},{"reset",true},{"resume",true}}},
                 {"history",k.history}});
         }
         J unpaired = J::array();
@@ -831,6 +936,8 @@ struct PairingCoordinator::Impl {
             }
             if (body.contains("label")) k.label=body["label"].get<std::string>();
             save(k);
+        } else if (k.controller && (action=="calibrate" || action=="calibrate-new" || action=="cancel-calibration")) {
+            return response({{"error","Calibration belongs to the hardware controller dashboard"}},409);
         } else if (action=="cancel-calibration") {
             if (k.phase!="calibration") return response({{"error","No active calibration"}},409);
             stopCalibration(k,"");
@@ -841,7 +948,7 @@ struct PairingCoordinator::Impl {
             else if (k.phase=="calibration-required") k.pendingManual="calibrate";
             save(k); log(k,"auto-connect-enabled");
         } else {
-            if (action!="mouse8" && action!="pair" && action!="mirror" && action!="calibrate" && action!="calibrate-new") return response({{"error","Unknown keyboard action"}},400);
+            if (action!="run-shortcut" && action!="mouse8" && action!="pair" && action!="mirror" && action!="calibrate" && action!="calibrate-new") return response({{"error","Unknown keyboard action"}},400);
             auto input=k.input.state();
             std::string capture=input.value("mouse",J::object()).value("capture",J::object()).value("state","");
             if (!k.present || !input.value("keyboardAvailable",false) || !input.value("available",false))
@@ -852,7 +959,7 @@ struct PairingCoordinator::Impl {
                 return response({{"error","Disconnect ControlFloor before calibrating the mouse"}},409);
             if ((action=="calibrate" || action=="calibrate-new") && (k.ip.empty() || !k.initialReport))
                 return response({{"error","Pair Keyboard first to learn the phone IP"}},409);
-            if (action=="mirror" && (k.phase=="live" || (k.ip.empty() && k.lastIP.empty())))
+            if (action=="mirror" && (k.phase=="live" || (k.ip.empty() && (k.controller ? k.controllerIP.empty() : k.lastIP.empty()))))
                 return response({{"error","Pair Keyboard first, or pause an existing connection before restarting mirroring"}},409);
             if (!acquire(k)) return response({{"error","Keyboard is owned by another UxPlay process"}},409);
             if (action=="pair") {
@@ -1102,10 +1209,13 @@ void PairingCoordinator::event(const std::string &type,const std::string &id,con
             if (k->phase!="live") { impl->result(*k,request,nullptr,"Pairing or shortcut execution is in progress"); return; }
             std::string action=request.at("action");
             if (isShortcutRequest(request)) {
+                if (k->unconfigured) {
+                    impl->result(*k,request,nullptr,"No LAN shortcut detected; install/configure it, then resume device identification"); return;
+                }
                 if (!k->work.empty()) { impl->result(*k,request,nullptr,"Input is busy; try the shortcut again"); return; }
                 try {
                     J input=shortcutInput(request); impl->command(*k,input); k->remoteShortcut=request; k->phase="shortcut";
-                    impl->task(*k,"shortcut-click","clickMouseButton",{{"button",8}});
+                    impl->task(*k,"shortcut-click","_runShortcut");
                 } catch (const std::exception &e) {
                     k->remoteShortcut=nullptr; k->requestId.clear(); k->phase="live";
                     impl->result(*k,request,nullptr,e.what());

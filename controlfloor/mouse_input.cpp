@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "mouse_input.h"
+#include "input_inventory.h"
+#include <glib.h>
 #include "navigation.h"
 #include <algorithm>
 #include <chrono>
@@ -28,7 +30,7 @@ std::string checkedText(const J &args) {
         if (!(c >= 0x20 && c <= 0x7e) && c != '\t' && c != '\n')
             throw std::runtime_error(
                 "Unsupported character at UTF-8 byte " + std::to_string(i + 1) +
-                "; iphone-use supports printable US ASCII, tab and LF newline only. Nothing was typed");
+                "; The input controller supports printable US ASCII, tab and LF newline only. Nothing was typed");
     }
     return text;
 }
@@ -44,7 +46,8 @@ struct MouseInput::Impl {
     std::thread worker;
     bool running = false, processing = false;
     unsigned long session = 0;
-    std::string url, selectedHost;
+    std::string url, selectedHost, controllerHost;
+    bool controller = false; // Accessed only on the input worker.
     std::deque<Job> jobs;
     std::deque<Result> results;
     J published = {{"available", false},
@@ -56,6 +59,28 @@ struct MouseInput::Impl {
                    {"error", "Mouse adapter is not enabled"}};
 
     J call(const std::string &path, const J &body = nullptr, int timeout = 2) {
+        std::string route=path;
+        J payload=body;
+        auto canonical=[](std::string key) {
+            if (key=="GoHome") return std::string("Home");
+            if (key=="AudioVolumeUp") return std::string("VolumeUp");
+            if (key=="AudioVolumeDown") return std::string("VolumeDown");
+            if (key=="AudioMute") return std::string("Mute");
+            return key;
+        };
+        if (controller) {
+            if (path=="/getKeyboardKeys" || path=="/getKeyboardShortcuts") {
+                gchar *escaped=g_uri_escape_string(controllerHost.c_str(),nullptr,false);
+                route=std::string("/keyboard/capabilities?device=")+escaped; g_free(escaped);
+            } else if (path=="/type") route="/keyboard/text";
+            else if (path=="/typeSpecialKey") {
+                route="/keyboard/press";
+                payload={{"device",body.at("device")},{"keys",J::array({canonical(body.at("key"))})}};
+            } else if (path=="/pressKeyChord") {
+                route="/keyboard/press";
+                for (auto &key:payload.at("keys")) key=canonical(key);
+            } else if (path=="/executeKeyboardShortcut") route="/keyboard/shortcut";
+        }
         ix::HttpClient client;
         auto args = client.createRequest();
         args->connectTimeout = 1;
@@ -64,17 +89,24 @@ struct MouseInput::Impl {
         args->compress = false;
         args->extraHeaders["Content-Type"] = "application/json";
         auto response =
-            body.is_null() ? client.get(url + path, args) : client.post(url + path, body.dump(), args);
-        if (response->statusCode != 200 || response->body.size() > 1024 * 1024) {
+            body.is_null() ? client.get(url + route, args) : client.post(url + route, payload.dump(), args);
+        if (response->statusCode != 200 || response->body.size() > 16 * 1024 * 1024) {
             J error = J::parse(response->body, nullptr, false);
             throw std::runtime_error(error.is_object() && error.contains("error") &&
                                              error["error"].is_string()
                                          ? error["error"].get<std::string>()
-                                         : "iphone-use HTTP " + std::to_string(response->statusCode));
+                                         : "Input controller HTTP " + std::to_string(response->statusCode));
         }
         J value = J::parse(response->body);
-        if (!value.is_object() || value.contains("error"))
-            throw std::runtime_error("Invalid/error response from iphone-use");
+        if (!value.is_object() || (value.contains("error") && !value["error"].is_null() && value["error"] != "" && path.find("/deviceStatus?") != 0))
+            throw std::runtime_error("Invalid/error response from input controller");
+        if (controller && path == "/getKeyboardShortcuts") {
+            for (auto &entry : value.at("shortcuts")) entry["executable"] = entry.value("supported",false);
+        }
+        // The controller confirms completion but does not return iphone-use's
+        // nested mouse state. Do not carry a stale 'down' across a successful Up.
+        if (controller && (path == "/mouseDown" || path == "/mouseUp"))
+            value["mouse"] = {{"down",path == "/mouseDown"}};
         return value;
     }
     void run() {
@@ -127,39 +159,55 @@ struct MouseInput::Impl {
             }
             if (Clock::now() >= probeAt) {
                 try {
-                    J hosts = call("/devices").at("bluetoothHosts");
+                    J hosts;
+                    if (controller && !selectedHost.empty()) {
+                        gchar *escaped = g_uri_escape_string(selectedHost.c_str(), nullptr, false);
+                        std::string path = std::string("/deviceStatus?device=") + escaped; g_free(escaped);
+                        hosts = J::array({call(path)});
+                    } else {
+                        J inventory = call("/devices");
+                        controller = controllerInventory(inventory);
+                        hosts = inventory.at(controller ? "devices" : "bluetoothHosts");
+                    }
                     if (!selectedHost.empty() && hosts.is_array()) {
                         J selected = J::array();
                         for (const auto &candidate : hosts)
-                            if (candidate.value("bluetoothHost", "") == selectedHost) selected.push_back(candidate);
+                            if (inputID(candidate,controller) == selectedHost) selected.push_back(candidate);
                         hosts = std::move(selected);
                     }
                     if (!hosts.is_array() || hosts.size() != 1)
-                        throw std::runtime_error("Exactly one Bluetooth phone must be connected");
-                    std::string found = hosts[0].at("bluetoothHost").get<std::string>();
-                    if (found.empty())
-                        throw std::runtime_error("Missing Bluetooth host identifier");
-                    if (host.empty())
-                        host = found;
-                    if (host != found)
-                        throw std::runtime_error(
-                            "Connected Bluetooth phone changed; restart UxPlay to select it");
-                    available = hosts[0].value("liveMouse", false);
-                    // New helpers expose keyboard readiness explicitly. Older versions
-                    // report subscriptions in diagnostics (keyboard report ID 1).
-                    keyboardAvailable = hosts[0].value("keyboard", false);
-                    consumerAvailable = hosts[0].value("consumerControls", false);
-                    if (!hosts[0].contains("keyboard")) {
-                        J diagnostics = hosts[0].value("bluetoothDiagnostics", J::object());
-                        J reports = diagnostics.value("subscribedReportIDs", J::array());
-                        keyboardAvailable = reports.is_array() &&
-                                            std::find(reports.begin(), reports.end(), J(1)) != reports.end();
+                        throw std::runtime_error("Select exactly one input controller");
+                    std::string found = inputID(hosts[0],controller);
+                    if (found.empty()) throw std::runtime_error("Missing input controller identifier");
+                    if (host.empty()) host = found;
+                    if (host != found) throw std::runtime_error("Input controller changed; restart to select it");
+                    controllerHost=found;
+                    const auto &device = hosts[0];
+                    if (controller) {
+                        keyboardAvailable = device.value("online",false) && device.value("bound",false) &&
+                            !device.value("calibrating",false);
+                        available = keyboardAvailable && device.value("calibrated",false) && device.value("ready",false);
+                        consumerAvailable=false;
+                        if (keyboardAvailable) {
+                            J catalog=call("/getKeyboardKeys");
+                            for (const auto &key:catalog.at("keys"))
+                                if (key.value("kind","")=="function" && key.value("supported",false)) consumerAvailable=true;
+                        }
+                    } else {
+                        available = device.value("liveMouse", false);
+                        keyboardAvailable = device.value("keyboard", false);
+                        consumerAvailable = device.value("consumerControls", false);
+                        if (!device.contains("keyboard")) {
+                            J reports = device.value("bluetoothDiagnostics", J::object()).value("subscribedReportIDs", J::array());
+                            keyboardAvailable = reports.is_array() &&
+                                std::find(reports.begin(), reports.end(), J(1)) != reports.end();
+                        }
                     }
                     if (!available) {
                         releasePending = true;
                         release();
                     }
-                    mouse = hosts[0].value("mouse", J::object());
+                    mouse = controller ? controllerMouse(hosts[0]) : hosts[0].value("mouse", J::object());
                     if (mouse.value("calibrating", false) && calibration.empty())
                         throw std::runtime_error("iphone-use mouse calibration is busy");
                     double w = calibratedWidth ? calibratedWidth : mouse.value("logicalWidth", 375.0);
@@ -169,7 +217,7 @@ struct MouseInput::Impl {
                         throw std::runtime_error("Invalid iphone-use logical dimensions");
                     width = static_cast<int>(std::min(w, h));
                     height = static_cast<int>(std::max(w, h));
-                    error = available ? "" : "Bluetooth mouse is not ready";
+                    error = available ? "" : "Input controller is not ready";
                     ++probeSequence;
                     if (releasePending)
                         release();
@@ -237,7 +285,7 @@ struct MouseInput::Impl {
                                 J value = call("/type", {{"device", host}, {"text", text}}, timeout);
                                 mouse = value.value("mouse", mouse);
                             } catch (const std::exception &e) {
-                                throw std::runtime_error(std::string("iphone-use text request failed: ") +
+                                throw std::runtime_error(std::string("Input controller text request failed: ") +
                                                          e.what() +
                                                          "; not retried. Delivery may be partial if the "
                                                          "connection failed during typing");
@@ -249,7 +297,23 @@ struct MouseInput::Impl {
                         Navigation plan = navigationPlan(action, job.args, w, h);
                         std::string endpoint;
                         J body;
-                        if (!plan.key.empty() && consumerAvailable) {
+                        if (controller && keyboardAvailable) {
+                            J catalog=call("/getKeyboardShortcuts");
+                            if (!plan.shortcut.empty()) for (const auto &entry:catalog.at("shortcuts")) {
+                                if (entry.value("id","")==plan.shortcut && entry.value("supported",false)) {
+                                    endpoint="/executeKeyboardShortcut";
+                                    body={{"id",plan.shortcut},{"revision",catalog.at("revision")}};
+                                    break;
+                                }
+                            }
+                            std::string key=plan.key=="GoHome" ? "Home" : plan.key=="AudioVolumeUp" ? "VolumeUp" :
+                                plan.key=="AudioVolumeDown" ? "VolumeDown" : plan.key;
+                            if (endpoint.empty() && !key.empty()) for (const auto &entry:catalog.at("keys")) {
+                                if (entry.value("name","")==key && entry.value("supported",false)) {
+                                    endpoint="/typeSpecialKey"; body={{"key",key}}; break;
+                                }
+                            }
+                        } else if (!plan.key.empty() && consumerAvailable) {
                             endpoint = "/typeSpecialKey";
                             body = {{"key", plan.key}};
                         } else if (!plan.shortcut.empty() && (keyboardAvailable || consumerAvailable)) {
@@ -298,7 +362,7 @@ struct MouseInput::Impl {
                             try {
                                 result.value = call(endpoint, body);
                             } catch (const std::exception &e) {
-                                throw std::runtime_error(std::string("iphone-use navigation request failed: ") +
+                                throw std::runtime_error(std::string("Input controller navigation request failed: ") +
                                     e.what() + "; not retried; no mouse fallback after submission");
                             }
                             result.value["inputMethod"] = "bluetoothKeyboard";
@@ -360,19 +424,27 @@ struct MouseInput::Impl {
                         try {
                             result.value = call("/" + action, body);
                         } catch (const std::exception &e) {
-                            throw std::runtime_error(std::string("iphone-use keyboard request failed: ") +
+                            throw std::runtime_error(std::string("Input controller keyboard request failed: ") +
                                 e.what() + "; not retried; submission may be uncertain after a transport failure");
                         }
                     } else {
                         if (!available)
                             throw std::runtime_error(error.empty() ? "Bluetooth mouse unavailable" : error);
-                        if (action == "clickMouseButton") {
+                        if (action == "clickMouseButton" || action == "_runShortcut") {
                             release();
                             if (held) throw std::runtime_error("Could not release mouse before button click");
-                            held = true;
-                            J body = {{"device", host}, {"button", job.args.value("button", 1)}};
-                            mouse = call("/mouseDown", body).value("mouse", mouse);
-                            mouse = call("/mouseUp", body).value("mouse", mouse);
+                            J body = {{"device", host}};
+                            if (controller) {
+                                body["button"] = action == "_runShortcut" ? 3 : job.args.value("button", 1);
+                                result.value = call("/clickMouseButton",body);
+                                mouse["down"] = false;
+                            } else {
+                                // Legacy iphone-use has no shortcut-trigger endpoint.
+                                body["button"] = action == "_runShortcut" ? 8 : job.args.value("button", 1);
+                                held = true;
+                                mouse = call("/mouseDown", body).value("mouse", mouse);
+                                mouse = call("/mouseUp", body).value("mouse", mouse);
+                            }
                             held = mouse.value("down", false);
                             if (held) throw std::runtime_error("Could not confirm mouse click release");
                         } else if (action == "enableLiveMouse") {
@@ -441,6 +513,7 @@ void MouseInput::start(const std::string &url, const std::string &host) {
     stop();
     impl->url = url;
     impl->selectedHost = host;
+    impl->controller = false;
     while (!impl->url.empty() && impl->url.back() == '/')
         impl->url.pop_back();
     impl->running = true;
@@ -514,7 +587,11 @@ void MouseInput::submit(const Json &request, const Json &args) {
             throw std::runtime_error(std::string(field) + " must be a nonempty string of at most 128 bytes");
         return value;
     };
-    if (action == "_mouseCalibration") {
+    if (action == "_runShortcut") {
+        // Private trigger, distinct from ControlFloor's runShortcut command
+        // (which queues a command for the phone's shortcut to fetch).
+        // No viewer-supplied target/button/coordinates cross this boundary.
+    } else if (action == "_mouseCalibration") {
         // Private coordinator API: deliberately absent from handles() so it
         // cannot be invoked directly by a ControlFloor viewer.
         clean = args;

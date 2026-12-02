@@ -16,8 +16,8 @@
 <section aria-labelledby="unpaired-heading"><div class="section-heading"><h2 id="unpaired-heading">Unpaired AirPlay <small id="unpaired-count">Waiting for status</small></h2><span class="note">Connected streams with no current keyboard/IP binding.</span></div>
 <div class="table-wrap" tabindex="0" aria-label="Unpaired AirPlay connections"><table id="unpaired-table"><colgroup><col style="width:15%"><col style="width:21%"><col style="width:19%"><col style="width:13%"><col style="width:20%"><col style="width:150px"></colgroup><thead><tr><th scope="col">Phone IP</th><th scope="col">Client name</th><th scope="col">AirPlay ID</th><th scope="col">Reported model</th><th scope="col">Connected since</th><th scope="col">Action</th></tr></thead><tbody id="unpaired"></tbody></table><p id="unpaired-empty" class="empty">No unpaired AirPlay connections.</p></div><p id="airplay-notice" class="note" role="status"></p></section>
 <div class="toolbar"><h2>Keyboard inventory <small id="visible-count" class="muted"></small></h2><input id="search" type="search" aria-label="Filter keyboards" placeholder="Find a keyboard, IP or device…"></div>
-<div class="table-wrap keyboard-scroll" tabindex="0" aria-label="Keyboard inventory; scroll horizontally for all columns"><table class="keyboard-table"><colgroup><col style="width:44px"><col style="width:172px"><col style="width:114px"><col style="width:90px"><col style="width:100px"><col style="width:78px"><col style="width:42px"><col style="width:70px"><col style="width:86px"><col style="width:80px"><col style="width:160px"><col style="width:148px"></colgroup><thead><tr><th scope="col">Auto</th><th scope="col">Keyboard ID / label</th><th scope="col">Phone IP</th><th scope="col">Pairing code</th><th scope="col">Serial number</th><th scope="col">Model</th><th scope="col">iOS</th><th scope="col">AirPlay</th><th scope="col">Input / capture</th><th scope="col">ControlFloor</th><th scope="col">Status</th><th scope="col">Action</th></tr></thead></table><p id="empty" class="empty" hidden>No keyboards yet. Waiting for iphone-use inventory.</p></div>
-<p class="note">Actions run immediately. Pair Keyboard stops at the IP callback; Start Screen Mirroring continues to ControlFloor. Inventory refreshes every second.</p>
+<div class="table-wrap keyboard-scroll" tabindex="0" aria-label="Keyboard inventory; scroll horizontally for all columns"><table class="keyboard-table"><colgroup><col style="width:44px"><col style="width:172px"><col style="width:114px"><col style="width:90px"><col style="width:100px"><col style="width:78px"><col style="width:42px"><col style="width:70px"><col style="width:86px"><col style="width:80px"><col style="width:160px"><col style="width:148px"></colgroup><thead><tr><th scope="col">Auto</th><th scope="col">Keyboard ID / label</th><th scope="col">Phone IP</th><th scope="col">Pairing code</th><th scope="col">Serial number</th><th scope="col">Model</th><th scope="col">iOS</th><th scope="col">AirPlay</th><th scope="col">Input / capture</th><th scope="col">ControlFloor</th><th scope="col">Status</th><th scope="col">Action</th></tr></thead></table><p id="empty" class="empty" hidden>No keyboards yet. Waiting for input controller inventory.</p></div>
+<p class="note">Actions run immediately. Hardware-controller devices use their current IP and calibration; start AirPlay manually to continue identification. Inventory refreshes every second.</p>
 <footer id="storage"></footer>
 </main>
 <template id="keyboard"><tbody class="keyboard-entry"><tr class="keyboard-row">
@@ -25,13 +25,13 @@
 <th scope="row"><span class="device-label"></span><span class="host mono"></span><button class="expand" aria-expanded="false">▸ Options &amp; recent events</button></th>
 <td><span class="ip mono"></span><span class="ip-note sub"></span></td><td class="code mono"></td><td class="serial mono"></td><td class="model"></td><td class="ios"></td><td class="airplay"></td><td class="input"></td><td class="provider"></td>
 <td><span class="phase"></span><p class="message"></p><p class="error"></p></td>
-<td><select class="action" aria-label="Keyboard action"><option value="">Action…</option><option value="pair">Pair Keyboard</option><option value="mirror">Start Screen Mirroring</option><option value="calibrate">Detect / calibrate mouse</option><option value="calibrate-new">Calibrate mouse — new profile</option><option value="cancel-calibration">Cancel mouse calibration</option><option value="mouse8">Mouse 8 — click once</option><option value="resume">Resume auto-connect</option><option value="reset">Reset &amp; pause</option></select></td></tr>
-<tr class="details-row" hidden><td colspan="12"><div class="details-grid"><div><form class="label-form"><label>Friendly label<input class="label" maxlength="80" placeholder="e.g. Shelf 2 · Phone 4"></label><button>Save</button></form><p class="full-status"></p><p class="mode note"></p><p class="identity-note note"></p><p class="note">Reset &amp; pause forgets the IP and device identity and turns auto-connect off. AirPlay stays connected in the unpaired list; disconnect it there if needed. A remembered IP is not a live connection.</p></div><div><strong>Recent events</strong><ol class="events"></ol></div></div></td></tr></tbody></template>
+<td><select class="action" aria-label="Keyboard action"><option value="">Action…</option><option value="pair">Pair Keyboard</option><option value="mirror">Start Screen Mirroring</option><option value="calibrate">Detect / calibrate mouse</option><option value="calibrate-new">Calibrate mouse — new profile</option><option value="cancel-calibration">Cancel mouse calibration</option><option value="run-shortcut">Run Shortcut</option><option value="resume">Resume auto-connect</option><option value="reset">Reset &amp; pause</option></select></td></tr>
+<tr class="details-row" hidden><td colspan="12"><div class="details-grid"><div><form class="label-form"><label>Friendly label<input class="label" maxlength="80" placeholder="e.g. Shelf 2 · Phone 4"></label><button>Save</button></form><p class="full-status"></p><p class="mode note"></p><p class="identity-note note"></p><p class="note">Reset &amp; pause forgets the IP and device identity and turns auto-connect off. AirPlay stays connected in the unpaired list; disconnect it there if needed. A remembered IP is not a live connection. Controller-managed IP bindings remain owned by the hardware controller; reset here only pauses UxPlay.</p></div><div><strong>Recent events</strong><ol class="events"></ol></div></div></td></tr></tbody></template>
 <script>
 'use strict';
 const $=id=>document.getElementById(id), keyboards=new Map();
 let snapshot=null, token='', online=false, nextDetailId=0;
-const phases={'calibration-required':'Mouse calibration required','calibration-complete':'Calibration complete · finishing setup',calibration:'Calibrating mouse',idle:'Uninitialized',remembered:'Saved binding',failed:'Retry / attention',paired:'Keyboard paired',starting:'Opening shortcut','going-home-for-pairing':'Going Home for pairing','home-key-delay':'Waiting before second Home','shortcut-launch-delay':'Waiting before Mouse 8','recovery-dismiss-delay':'Waiting before dismissing popup','dismissing-shortcut-prompt':'Dismissing old popup','waiting-for-pairing-arm':'Waiting for shortcut · not armed','prompt-delay':'Waiting for prompt','typing-token':'Typing pairing code','awaiting-initial-report':'Waiting for IP callback','starting-replay':'Starting mirroring','waiting-for-airplay':'Waiting for AirPlay / About','waiting-for-about':'Reusing AirPlay · waiting for About','reading-about':'Reading device identity','going-home':'Finishing setup','connecting-to-controlfloor':'Connecting to ControlFloor','connected-to-controlfloor':'Connected to ControlFloor',shortcut:'Running shortcut',offline:'Keyboard offline'};
+const phases={paused:'Auto-connect paused','controller-unpaired':'Unpaired in controller','controller-calibration':'Waiting for controller readiness','controller-airplay':'Waiting for AirPlay','calibration-required':'Mouse calibration required','calibration-complete':'Calibration complete · finishing setup',calibration:'Calibrating mouse',idle:'Uninitialized',remembered:'Saved binding',failed:'Retry / attention',paired:'Keyboard paired',starting:'Opening shortcut','going-home-for-pairing':'Going Home for pairing','home-key-delay':'Waiting before second Home','shortcut-launch-delay':'Waiting before Mouse 8','recovery-dismiss-delay':'Waiting before dismissing popup','dismissing-shortcut-prompt':'Dismissing old popup','waiting-for-pairing-arm':'Waiting for shortcut · not armed','prompt-delay':'Waiting for prompt','typing-token':'Typing pairing code','awaiting-initial-report':'Waiting for IP callback','starting-replay':'Starting mirroring','waiting-for-airplay':'Waiting for AirPlay / About','waiting-for-about':'Reusing AirPlay · waiting for About','reading-about':'Reading device identity','going-home':'Finishing setup','connecting-to-controlfloor':'Connecting to ControlFloor','connected-to-controlfloor':'Connected to ControlFloor',shortcut:'Running shortcut',offline:'Keyboard offline'};
 function text(node,selector,value){const element=node.querySelector(selector);if(element.textContent!==value)element.textContent=value;}
 async function command(view, action, extra={}){
   if(view.busy||!online)return;
@@ -113,19 +113,24 @@ function render(){
     if(!node.hidden)visible++;
     const identity=row.identity||{}, meta=row.metadata||{};
     text(node,'.device-label',row.label||identity.name||'');text(node,'.host',row.id);
-    const phase=online?row.displayPhase:'status-unavailable', phaseLabel=online?(phases[phase]||phase):'Status unavailable';
+    const phase=online?row.displayPhase:'status-unavailable', phaseLabel=online?((row.unconfigured?'Unconfigured · ':'')+(phases[phase]||phase)):'Status unavailable';
     text(node,'.phase',phaseLabel);
     node.querySelector('.phase').className='phase '+(!online||phase==='failed'?'warning':phase==='offline'||phase==='idle'||phase==='remembered'?'neutral':'');
     if(!view.busy&&row.autoConnect===view.autoPending)delete view.autoPending;
     const checkbox=node.querySelector('.automatic');checkbox.checked=view.autoPending??row.autoConnect;checkbox.disabled=view.busy||!online;
     text(node,'.mode',!row.autoConnect?'Manual controls only':row.manualHold?'Automatic startup paused by a manual action. Use Resume auto-connect.':'Automatic pairing enabled');
-    text(node,'.ip',row.ip||row.savedIP||'—');text(node,'.ip-note',row.ip?(row.bindingVerified?'Bound':'Resuming'):row.savedIP?'Remembered':'Unpaired');
-    text(node,'.code',row.pairingCode||'—');text(node,'.serial',identity.serialNumber||'—');
+    text(node,'.ip',row.ip||row.savedIP||'—');text(node,'.ip-note',row.ip?(row.controllerManaged?'Controller-bound':row.bindingVerified?'Bound':'Resuming'):row.savedIP?'Remembered':'Unpaired');
+    text(node,'.code',row.pairingCode||'—');text(node,'.serial',row.ephemeralID||identity.serialNumber||'—');
     text(node,'.model',identity.modelName||meta.model||'—');text(node,'.ios',identity.osVersion||meta.iosVersion||'—');
     text(node,'.airplay',online?(row.airplayConnected?'Connected':'—'):'Unknown');node.querySelector('.airplay').classList.toggle('good',online&&row.airplayConnected);
     text(node,'.provider',online?(row.providerConnected?'Connected':row.providerTransportOpen?'Confirming':'—'):'Unknown');node.querySelector('.provider').classList.toggle('good',online&&row.providerConnected);
-    text(node,'.input',online?`${row.inputReady?'Ready':'Unavailable'} / ${row.captureState||'unknown'}`:'Unknown');
-    const select=node.querySelector('.action');for(const option of select.options)option.disabled=!!option.value&&!row.actions[option.value];select.disabled=view.busy||!online;
+    text(node,'.input',online?`${row.inputReady?'Ready':'Unavailable'} / ${row.controllerManaged?row.controllerPhase||'controller':row.captureState||'unknown'}`:'Unknown');
+    const select=node.querySelector('.action');for(const option of select.options){
+      option.disabled=!!option.value&&!row.actions[option.value];
+      option.hidden=!!row.controllerManaged&&['calibrate','calibrate-new','cancel-calibration'].includes(option.value);
+      if(option.value==='pair')option.textContent=row.controllerManaged?'Resume device identification':'Pair Keyboard';
+      if(option.value==='mirror')option.textContent=row.controllerManaged?'Use connected AirPlay':'Start Screen Mirroring';
+    }select.disabled=view.busy||!online;
     const message=view.busy?'Sending…':row.pendingAction?`Queued: ${row.pendingAction}`:row.retryIn>0?`Retrying in ${Math.ceil(row.retryIn)} seconds`:row.operation||((row.manualHold&&row.autoConnect)?'Automatic startup paused':view.notice||'');
     const error=view.error||row.error||'';text(node,'.message',message);text(node,'.error',error);
     node.querySelector('.message').title=message;node.querySelector('.error').title=error;
@@ -135,7 +140,7 @@ function render(){
     node.querySelector('.label-form button').disabled=view.busy||!online;
     renderEvents(view,row);
   }
-  $('empty').hidden=visible>0;$('empty').textContent=snapshot.keyboards.length?'No keyboards match your search.':'No keyboards yet. Waiting for iphone-use inventory.';
+  $('empty').hidden=visible>0;$('empty').textContent=snapshot.keyboards.length?'No keyboards match your search.':'No keyboards yet. Waiting for input controller inventory.';
   $('visible-count').textContent=query?`· ${visible} shown`:'';
   $('known').textContent=snapshot.keyboards.length;
   $('present').textContent=online?snapshot.keyboards.filter(k=>k.present).length:'—';
@@ -150,7 +155,7 @@ async function poll(){
     const response=await fetch('/api/keyboards',{cache:'no-store',signal:AbortSignal.timeout(5000)});if(!response.ok)throw Error(`HTTP ${response.status}`);
     snapshot=await response.json();token=snapshot.mutationToken;online=true;
     $('connection').textContent=snapshot.inventoryError?'Coordinator online · inventory unavailable':'Coordinator online · refreshing';$('connection').className=snapshot.inventoryError?'stale':'';
-    $('helper').textContent=`iphone-use: ${snapshot.helper}`;$('alert').textContent=snapshot.inventoryError?`Inventory: ${snapshot.inventoryError}`:'';
+    $('helper').textContent=`Input controller: ${snapshot.helper}`;$('alert').textContent=snapshot.inventoryError?`Inventory: ${snapshot.inventoryError}`:'';
     $('storage').textContent=`Saved preferences and bindings: ${snapshot.database}`;
   }catch(error){online=false;$('connection').textContent='Coordinator unreachable';$('connection').className='stale';$('alert').textContent=`Showing the last snapshot. Controls are disabled until reconnection. ${error.message}`;}
   finally{polling=false;render();}

@@ -1,5 +1,9 @@
 # LAN web mouse calibration
 
+> This page documents the retained **legacy iphone-use** path. The new default
+> hardware controller owns calibration; UxPlay skips this stage and hides its
+> calibration actions for those devices. See [current setup](HARDWARE_CONTROLLER.md).
+
 LAN startup automatically runs mouse detection/calibration **after About OCR has
 identified the hardware and before ControlFloor admission**. Mouse 8 invokes the
 LAN shortcut's `open-url` command to launch the page. The calibration itself uses

@@ -101,6 +101,31 @@ async def main(binary):
                 await asyncio.sleep(.7);assert sessions.empty()
                 assert not any(e.get('ready') for e in events if e.get('connection')==3)
                 print('PASS reconnect requires new binding; stale IPC cannot re-admit or reuse old OCR identity')
+                setup=root/'setup.png';Image.new('RGB',(650,700),'gray').save(setup)
+                await command('frame',path=str(setup))
+                binding.update(connection=3,token='unconfigured-session',about=False,admit=False,unconfigured=True,peer='127.0.0.1')
+                await command('pairing',message=binding);await asyncio.sleep(.3);assert sessions.empty()
+                await command('pairing',message=dict(binding,peer='not-an-ip',admit=True));await asyncio.sleep(.3);assert sessions.empty()
+                binding['admit']=True;await command('pairing',message=binding)
+                udid,s=await asyncio.wait_for(sessions.get(),15);assert udid=='unconfigured-127.0.0.1',udid
+                info=(await s.command('getDeviceInformation'))['value']
+                assert info['serialNumber']=='' and info['hardwareModelName']=='' and info['name']=='Unconfigured 127.0.0.1',info
+                assert not any(e.get('ready') for e in events if e.get('token')=='unconfigured-session')
+                shot=asyncio.create_task(s.command('getScreenshot'));await command('frame',path=str(setup));assert (await shot)['binaryLength']>100
+                pending=asyncio.create_task(s.command('typeSpecialKey',{'key':'Backspace'}))
+                await until(lambda:any(e.get('type')=='input' and e.get('token')=='unconfigured-session' for e in events))
+                emitted=next(e for e in events if e.get('type')=='input' and e.get('token')=='unconfigured-session')
+                assert emitted['args']['modelName']==''
+                await command('pairing',message={'type':'input-result','connection':3,'token':binding['token'],'request':emitted['request'],'value':{'submitted':True},'error':''})
+                assert (await pending)['value']['submitted']
+                await command('pairing',message={'type':'revoke','connection':3,'token':binding['token']})
+                binding.update(token='configured-session',unconfigured=False,about=True,admit=False)
+                await command('pairing',message=binding);await command('frame',path=str(picture))
+                await until(lambda:any(e.get('ready') and e.get('token')==binding['token'] for e in events))
+                binding['admit']=True;await command('pairing',message=binding)
+                udid,s=await asyncio.wait_for(sessions.get(),15);assert udid=='airplay-LANTEST23456',udid
+                print('PASS ephemeral IPv4 admission without OCR, empty real identity fields, video/input, and configured re-identification')
+
             except BaseException:
                 log.flush();log.seek(0);print(log.read(),file=sys.stderr);raise
             finally:

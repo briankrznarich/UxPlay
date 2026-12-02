@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include <arpa/inet.h>
 #include "controlfloor.h"
 #include "mouse_input.h"
 #include "audio.h"
@@ -916,19 +917,33 @@ void network() {
             controlfloor::Identity identity;
             bool ready = identityGate.ready(revision, identity);
             // An explicit synthetic source has no phone/Bonjour listener. Keep the
-            // old protocol tests independent of OCR; real AirPlay never bypasses it.
+            // old protocol tests independent of OCR. Real unconfigured admission
+            // is authorized separately by the IP/controller coordinator below.
             if (opt.test) {
                 identity.serial = "test-12345"; identity.name = "synthetic-airplay-id";
                 identity.modelName = "Synthetic video"; ready = true;
             }
+            std::string ephemeralID;
             if (opt.lan) {
-                ready = ready && binding.value("connection",0UL) == revision && binding.value("admit",false);
+                bool admitted=binding.value("connection",0UL)==revision && binding.value("admit",false);
+                if (admitted && binding.value("unconfigured",false)) {
+                    std::string peer=binding.value("peer",""); in_addr address;
+                    ready=inet_pton(AF_INET,peer.c_str(),&address)==1 && !binding.value("keyboard","").empty();
+                    if (ready) {
+                        std::lock_guard<std::mutex> frameLock(frameMutex);
+                        ready=latest && sampleConnection==revision;
+                    }
+                    if (ready) {
+                        ephemeralID="unconfigured-"+peer;
+                        identity=controlfloor::Identity(); identity.name="Unconfigured "+peer;
+                    }
+                } else ready = ready && admitted;
                 if (ready) identity.keyboard = binding.value("keyboard", "");
             }
             if (ready) {
                 std::lock_guard<std::mutex> session(lifecycleMutex);
                 if (revision == connectionRevision && connected) {
-                    std::string id = "airplay-" + identity.serial;
+                    std::string id = ephemeralID.empty() ? "airplay-" + identity.serial : ephemeralID;
                     if (!deviceLease.acquire("device:" + id)) {
                         // A duplicate serial must never evict another provider.
                         if (!leaseWarning) log("Duplicate device identity is already registered by another local worker; waiting");
@@ -1315,8 +1330,8 @@ extern "C" void cf_help() {
         "--controlfloor-config FILE    Private provider credentials JSON\n"
         "--controlfloor-insecure       Disable server TLS verification (test only)\n"
         "--controlfloor-test-source    Use generated video instead of a phone\n"
-        "--controlfloor-mouse          Use sole iphone-use Bluetooth phone for mouse/text (localhost:7390)\n"
-        "--controlfloor-mouse-url URL  Override iphone-use HTTP endpoint and enable mouse\n");
+        "--controlfloor-mouse          Use sole hardware controller for mouse/text (localhost:7392)\n"
+        "--controlfloor-mouse-url URL  Override input controller HTTP endpoint and enable mouse\n");
 }
 extern "C" int cf_option(int argc, char **argv, int *index) {
     std::string a = argv[*index];
@@ -1324,11 +1339,11 @@ extern "C" int cf_option(int argc, char **argv, int *index) {
         return 0;
     if (a == "--controlfloor-lan") {
         opt.enabled = opt.lan = true;
-        if (opt.mouseURL.empty()) opt.mouseURL = "http://127.0.0.1:7390";
+        if (opt.mouseURL.empty()) opt.mouseURL = "http://127.0.0.1:7392";
     } else if (a == "--controlfloor-provider")
         opt.enabled = true;
     else if (a == "--controlfloor-mouse")
-        opt.mouseURL = "http://127.0.0.1:7390";
+        opt.mouseURL = "http://127.0.0.1:7392";
     else if (a == "--controlfloor-register") {
         opt.enabled = true;
         opt.registration = true;
