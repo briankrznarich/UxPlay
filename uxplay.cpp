@@ -3680,6 +3680,7 @@ int main (int argc, char *argv[]) {
         read_config_file(config_file.c_str(), argv[0]);
     }
     parse_arguments (argc, argv);
+    configure_bind_address();
 #ifdef ENABLE_FLEETPOST
     if (fp_prepare()) exit(1);
     if (fp_enabled()) {
@@ -3703,9 +3704,6 @@ int main (int argc, char *argv[]) {
         }
     }
 #endif
-
-
-    configure_bind_address();
 
 #if !defined(__APPLE__) || !defined(UXPLAY_HAVE_APPLE_P2P)
     if (peer_to_peer) {

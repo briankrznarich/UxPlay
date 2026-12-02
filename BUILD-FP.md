@@ -15,12 +15,16 @@ cmake --build build/fp -j6
 Download credentials from FleetPost's **Devices → Providers and sites** first.
 
 ```sh
-./build/fp/uxplay -multi 4 \
+./build/fp/uxplay -multi 4 -bind en0 \
   --fleetpost-config "$HOME/Downloads/Brian-s-Laptop.json" \
   -n "ControlFloor AirPlay" -nh -vsync no
 ```
 
 Use **`build/fp/uxplay`** and **`--fleetpost-config`** (two hyphens).
+`-bind en0` accepts AirPlay over IPv4 on the Mac's Wi-Fi interface and scopes
+Bonjour to it. You can substitute a local IPv4 address, or omit `-bind` for the
+normal dual-stack listener. Outgoing FleetPost connections keep normal routing.
+
 Then select **ControlFloor AirPlay** in the phone's Screen Mirroring menu.
 Stop UxPlay with Ctrl-C. Rebuild with the build commands above after updating `fp`.
 
