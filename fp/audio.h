@@ -16,6 +16,7 @@ public:
     struct Packet {
         std::string bytes, encoding;
         size_t silenceBytes = 0;
+        bool audible = false;
         double durationMs = 0;
     };
     std::atomic<bool> available{false};

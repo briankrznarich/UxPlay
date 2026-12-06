@@ -13,7 +13,7 @@ extern "C" int fp_run_test_source() {
     GError *error = nullptr;
     auto pipeline =
         gst_parse_launch("videotestsrc is-live=true pattern=ball ! "
-                         "video/x-raw,width=720,height=1280,framerate=30/1 ! tee name=video "
+                         "video/x-raw,format=I420,width=720,height=1280,framerate=30/1 ! tee name=video "
                          "video. ! queue ! fakesink sync=false async=false video. ! queue leaky=downstream "
                          "max-size-buffers=1 ! appsink name=fp_capture sync=false max-buffers=1 drop=true "
                          "audiotestsrc is-live=true samplesperbuffer=441 wave=sine ! "

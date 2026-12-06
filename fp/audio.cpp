@@ -99,6 +99,9 @@ bool AudioStream::take(Packet &out) {
             else { append(sumLeft/ratio); append(sumRight/ratio); }
             carry=sumLeft=sumRight=0;
         }
+        // Detect activity in the delivered encoding, including quantization and
+        // stereo-to-mono cancellation. Included silence must not hold video fast.
+        for (unsigned char value : packet.bytes) packet.audible |= value != 0;
         zeroFrames=allZero ? zeroFrames+chunk.bytes.size()/4 : 0;
         if (allZero && zeroFrames>44100 && silence!="include") {
             if (silence=="report") silenceBytes+=packet.bytes.size();

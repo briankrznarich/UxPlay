@@ -9,7 +9,9 @@ J defaults() {
             {"flowControlVersion", 1},
             {"adaptationPolicy", "fixed"},
             {"videoQualityPreset", "custom"},
-            {"burstDuration", 0},
+            {"burstDuration", 3.0},
+            {"idleFramesPerSecond", 0.0},
+            {"suppressMinorChanges", false},
             {"burst", J::object()},
             {"assumeAvailableBytesPerSecond", 0},
             {"providerMaxFramesPerSecond", 0},
@@ -31,6 +33,7 @@ void mergeSettings(J &target, const J &patch, bool burst = false) {
                                                   {"jpegQuality", 100},
                                                   {"flowControlVersion", 2},
                                                   {"burstDuration", 60},
+                                                  {"idleFramesPerSecond", 240},
                                                   {"assumeAvailableBytesPerSecond", 1e9},
                                                   {"providerMaxFramesPerSecond", 240},
                                                   {"providerMaxBytesPerSecond", 1e9},
@@ -41,6 +44,11 @@ void mergeSettings(J &target, const J &patch, bool burst = false) {
     for (auto it = patch.begin(); it != patch.end(); ++it) {
         const auto &k = it.key();
         const auto &v = it.value();
+        if (k == "suppressMinorChanges") {
+            if (!v.is_boolean()) throw std::runtime_error("suppressMinorChanges must be boolean");
+            target[k] = v;
+            continue;
+        }
         if (k == "vidstream") {
             if (!v.is_object())
                 throw std::runtime_error("vidstream must be an object");
@@ -106,7 +114,7 @@ void mergeSettings(J &target, const J &patch, bool burst = false) {
             target[k] = def.at(k);
         else if (n == -1)
             target[k] = (k == "jpegQuality" ? 100 : k == "maxScale" ? 1 : k == "flowControlVersion" ? 1 : 0);
-        else if (k == "maxFramesPerSecond" || k == "maxScale" || k == "burstDuration")
+        else if (k == "maxFramesPerSecond" || k == "idleFramesPerSecond" || k == "maxScale" || k == "burstDuration")
             target[k] = n;
         else {
             if (std::floor(n) != n)
@@ -135,6 +143,7 @@ GstFlowReturn captureAudio(GstAppSink *sink, gpointer) {
         GstBuffer *buffer = gst_sample_get_buffer(sample);
         if (buffer && gst_buffer_map(buffer, &map, GST_MAP_READ)) {
             audioStream.capture(map.data, map.size);
+            work.signal();
             gst_buffer_unmap(buffer, &map);
         }
     }
@@ -176,6 +185,8 @@ GstFlowReturn capture(GstAppSink *sink, gpointer) {
             sampleEpoch = epoch;
             sampleConnection = revision;
             ++sampleSequence;
+            sampleArrived = Clock::now();
+            work.signal();
             s = nullptr;
         } else
             dropped++;
@@ -187,44 +198,73 @@ GstFlowReturn capture(GstAppSink *sink, gpointer) {
 void encoder() {
     GstElement *pipe = nullptr, *src = nullptr, *sink = nullptr;
     std::string previous;
-    auto last = Clock::now() - std::chrono::seconds(1);
-    auto burstStart = last;
-    bool wasForwarding = false;
+    fleetpost::FrameSchedule schedule;
+    unsigned long processedSequence = 0, processedEpoch = 0, screenshotEpoch = 0;
+    bool minorPending = false;
+    double minorRetryAt = 0;
     while (running) {
+        auto seen = work.observe();
         if (!active || !online || (!forwarding && !screenshotDemand)) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            work.wait(seen);
             continue;
         }
-        bool enabled = forwarding;
-        if (enabled && !wasForwarding)
-            burstStart = Clock::now();
-        wasForwarding = enabled;
+        const bool screenshot = screenshotDemand;
         GstSample *sample = nullptr;
-        unsigned long e = 0;
+        unsigned long e = 0, sequence = 0;
+        Clock::time_point arrived;
         {
             std::lock_guard<std::mutex> l(frameMutex);
-            // Retain the displayed raw frame: an unchanged AirPlay screen may
-            // supply no new frames between opening the viewer and startVideo.
             sample = latest ? gst_sample_ref(latest) : nullptr;
             e = sampleEpoch;
+            sequence = sampleSequence;
+            arrived = sampleArrived;
         }
-        if (!sample) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
-            continue;
-        }
+        if (!sample) { work.wait(seen); continue; }
+        double now = monotonicSeconds();
         J conf = snapshot();
-        if (std::chrono::duration<double>(Clock::now() - burstStart).count() <
-            conf.value("burstDuration", 0.0))
-            conf.update(conf["burst"]);
-        double fps = conf.value("maxFramesPerSecond", 15.0),
-               providerFPS = conf.value("providerMaxFramesPerSecond", 0.0);
-        if (providerFPS > 0)
-            fps = fps > 0 ? std::min(fps, providerFPS) : providerFPS;
-        if (fps > 0 && std::chrono::duration<double>(Clock::now() - last).count() < 1.0 / fps) {
+        double idleFPS = conf.value("idleFramesPerSecond", 0.0);
+        bool busy;
+        double activityRemaining;
+        {
+            std::lock_guard<std::mutex> l(stateMutex);
+            busy = activity.busy(now);
+            activityRemaining = std::max(activity.interactionUntil, activity.audioUntil) - now;
+        }
+        if (busy) conf.update(conf["burst"]);
+        double fps = conf.value("maxFramesPerSecond", 15.0);
+        if (!busy && idleFPS > 0 && conf.value("burstDuration", 3.0) > 0)
+            fps = fps > 0 ? std::min(fps, idleFPS) : idleFPS;
+        double providerFPS = conf.value("providerMaxFramesPerSecond", 0.0);
+        if (providerFPS > 0) fps = fps > 0 ? std::min(fps, providerFPS) : providerFPS;
+        double demandFPS = fps > 0 ? fps : 60;
+        if (targetFPS.exchange(demandFPS) != demandFPS) work.signal();
+        double slowdown = transportSlowdown.load();
+        if (slowdown > 1) fps = demandFPS / slowdown;
+        // Refresh demand before waiting for capacity: a burst must enlarge an
+        // idle-sized window immediately, even when its old window was full.
+        if (!encoderPermitted && !screenshot) {
             gst_sample_unref(sample);
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            work.wait(seen, .05);
             continue;
         }
+        bool fresh = sequence != processedSequence || e != processedEpoch;
+        if ((screenshot && screenshotEpoch == e) ||
+            (!screenshot && !fresh && (!minorPending || (!busy && now < minorRetryAt)))) {
+            gst_sample_unref(sample);
+            work.wait(seen, minorPending ? std::max(.001, minorRetryAt - now) : 60);
+            continue;
+        }
+        double delay = screenshot ? 0 : schedule.wait(now, fps);
+        if (delay > 0) {
+            gst_sample_unref(sample);
+            if (activityRemaining > 0) delay = std::min(delay, activityRemaining);
+            work.wait(seen, delay);
+            continue;
+        }
+        if (!screenshot) schedule.accept(now, fps);
+        processedSequence = sequence;
+        processedEpoch = e;
+        auto encodeStart = Clock::now();
         GstVideoInfo vi;
         gst_video_info_init(&vi);
         if (!gst_video_info_from_caps(&vi, gst_sample_get_caps(sample))) {
@@ -305,6 +345,26 @@ void encoder() {
         bool inputMapped = gst_video_frame_map(&input, &vi, gst_sample_get_buffer(sample), GST_MAP_READ);
         bool outputMapped = buffer && gst_video_frame_map(&output, &vi, buffer, GST_MAP_WRITE);
         bool copied = inputMapped && outputMapped && gst_video_frame_copy(&output, &input);
+        fleetpost::Fingerprint fingerprint{};
+        bool hasFingerprint = copied && conf.value("suppressMinorChanges", false) &&
+                              (GST_VIDEO_INFO_IS_YUV(&vi) || GST_VIDEO_INFO_IS_RGB(&vi)) &&
+                              !GST_VIDEO_FORMAT_INFO_IS_TILED(vi.finfo) &&
+                              GST_VIDEO_INFO_COMP_DEPTH(&vi, 0) == 8 &&
+                              GST_VIDEO_INFO_COMP_DEPTH(&vi, 1) == 8 &&
+                              GST_VIDEO_INFO_COMP_DEPTH(&vi, 2) == 8;
+        if (hasFingerprint && GST_VIDEO_INFO_IS_YUV(&vi)) {
+            const auto *pixels = GST_VIDEO_FRAME_COMP_DATA(&output, 0);
+            int stride = GST_VIDEO_FRAME_COMP_STRIDE(&output, 0);
+            int pixelStride = GST_VIDEO_FRAME_COMP_PSTRIDE(&output, 0);
+            fingerprint = fleetpost::sampleLuma(pixels, w, h, stride, pixelStride);
+        } else if (hasFingerprint) {
+            fingerprint = fleetpost::sampleRGB(GST_VIDEO_FRAME_COMP_DATA(&output, 0),
+                GST_VIDEO_FRAME_COMP_DATA(&output, 1), GST_VIDEO_FRAME_COMP_DATA(&output, 2), w, h,
+                {GST_VIDEO_FRAME_COMP_STRIDE(&output, 0), GST_VIDEO_FRAME_COMP_STRIDE(&output, 1),
+                 GST_VIDEO_FRAME_COMP_STRIDE(&output, 2)},
+                {GST_VIDEO_FRAME_COMP_PSTRIDE(&output, 0), GST_VIDEO_FRAME_COMP_PSTRIDE(&output, 1),
+                 GST_VIDEO_FRAME_COMP_PSTRIDE(&output, 2)});
+        }
         if (inputMapped)
             gst_video_frame_unmap(&input);
         if (outputMapped)
@@ -318,7 +378,22 @@ void encoder() {
                 std::lock_guard<std::mutex> l(stateMutex);
                 encoderError = "Could not map/copy decoded frame into CPU memory";
             }
-            last = Clock::now();
+
+            continue;
+        }
+        bool suppress = false;
+        if (hasFingerprint && !screenshot && !busy && idleFPS > 0) {
+            std::lock_guard<std::mutex> l(frameMutex);
+            double sinceSent = std::chrono::duration<double>(Clock::now() - lastVideoSent).count();
+            suppress = haveSentFingerprint && fingerprintEpoch == e && fingerprintGeneration == frameGeneration &&
+                       fleetpost::minorChange(lastSentFingerprint, fingerprint) && sinceSent < 1 / idleFPS;
+            if (suppress) minorRetryAt = monotonicSeconds() + 1 / idleFPS - sinceSent;
+        }
+        minorPending = suppress;
+        if (suppress) {
+            ++minorFramesSkipped;
+            gst_buffer_unref(buffer);
+            gst_sample_unref(sample);
             continue;
         }
         GST_BUFFER_PTS(buffer) = GST_CLOCK_TIME_NONE;
@@ -362,18 +437,26 @@ void encoder() {
                 f.epoch = e;
                 f.generation = frameGeneration;
                 f.timestamp = millis();
+                f.capturedAt = arrived;
+                f.encodedAt = Clock::now();
+                f.encodeMs = std::chrono::duration<double, std::milli>(f.encodedAt - encodeStart).count();
+                f.hasFingerprint = hasFingerprint;
+                f.fingerprint = fingerprint;
+                lastEncodeMs = std::chrono::duration<double, std::milli>(f.encodedAt - encodeStart).count();
                 std::lock_guard<std::mutex> l(frameMutex);
                 if (e == epoch && (forwarding || screenshotDemand)) {
                     if (!pending.bytes.empty())
                         dropped++;
                     pending = std::move(f);
                     encoded++;
+                    if (screenshot) screenshotEpoch = e;
+                    work.signal();
                 }
             }
             gst_buffer_unmap(gst_sample_get_buffer(jpg), &map);
         }
         gst_sample_unref(jpg);
-        last = Clock::now();
+
     }
     if (pipe) {
         gst_element_set_state(pipe, GST_STATE_NULL);

@@ -397,7 +397,7 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
                 g_string_append(launch, " ! ");
 #ifdef ENABLE_FLEETPOST
                 if (fp_enabled() && !jpeg_pipeline) {
-                    g_string_append(launch, "tee name=fp_tee ! queue ! ");
+                    g_string_append(launch, "tee name=fp_tee ! queue leaky=downstream max-size-buffers=1 max-size-bytes=0 max-size-time=0 ! ");
                 }
 #endif
                 g_string_append(launch, "videoscale ! ");

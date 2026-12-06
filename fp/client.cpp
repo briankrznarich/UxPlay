@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "client.h"
 #include "audio.h"
+#include "media_policy.h"
+#include <condition_variable>
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -44,11 +46,16 @@ int nativeWidth = 0, nativeHeight = 0;
 std::string generation, phoneName, phoneModel, airplayID, peerIP, sourceSession, rawCaps, encoderError;
 GstSample *latest = nullptr;
 unsigned long sampleEpoch = 0, sampleConnection = 0, sampleSequence = 0;
+Clock::time_point sampleArrived{};
 struct Frame {
     std::string bytes, generation;
     int width = 0, height = 0;
     unsigned long epoch = 0;
     int64_t timestamp = 0;
+    Clock::time_point capturedAt{}, encodedAt{};
+    double encodeMs = 0;
+    bool hasFingerprint = false;
+    fleetpost::Fingerprint fingerprint{};
 };
 Frame pending;
 struct Request {
@@ -60,6 +67,33 @@ std::deque<Request> requests;
 size_t requestBytes = 0;
 std::thread networkThread, encoderThread;
 ix::WebSocket mediaSocket;
+struct Wake {
+    std::mutex mutex;
+    std::condition_variable cv;
+    unsigned long revision = 0;
+    unsigned long observe() { std::lock_guard<std::mutex> l(mutex); return revision; }
+    void signal() { { std::lock_guard<std::mutex> l(mutex); ++revision; } cv.notify_all(); }
+    void wait(unsigned long seen, double seconds = 60) {
+        std::unique_lock<std::mutex> l(mutex);
+        cv.wait_for(l, std::chrono::duration<double>(seconds), [&] { return revision != seen || !running; });
+    }
+} work;
+std::atomic<bool> encoderPermitted{false};
+std::atomic<double> transportSlowdown{1}, targetFPS{15}, lastEncodeMs{0}, lastFrameAgeMs{0};
+std::atomic<unsigned long> minorFramesSkipped{0};
+fleetpost::Activity activity; // stateMutex
+fleetpost::Fingerprint lastSentFingerprint{}; // frameMutex
+bool haveSentFingerprint = false;
+unsigned long fingerprintEpoch = 0;
+std::string fingerprintGeneration;
+Clock::time_point lastVideoSent{};
+double monotonicSeconds() {
+    return std::chrono::duration<double>(Clock::now().time_since_epoch()).count();
+}
+void burstFor(double seconds) {
+    { std::lock_guard<std::mutex> l(stateMutex); activity.burstFor(monotonicSeconds(), seconds); }
+    work.signal();
+}
 std::atomic<bool> needHello{false}, blocked{false};
 std::atomic<int> httpError{0};
 std::atomic<int64_t> lastReceived{0};
@@ -181,6 +215,8 @@ void invalidate(bool retain) {
     }
     if (retain)
         sampleEpoch = epoch;
+    haveSentFingerprint = false;
+    work.signal();
 }
 std::string authenticate(bool invalidateCache) {
     // All workers on this installation share an HTTP login, avoiding a login burst
@@ -273,6 +309,7 @@ void network() {
                 requests.push_back({std::move(value), Clock::now(), message->str.size()});
                 requestBytes += message->str.size();
                 lastReceived = millis();
+                work.signal();
             } catch (const std::exception &error) {
                 log(error.what());
                 online = false;
@@ -283,12 +320,13 @@ void network() {
     bool started = false;
     unsigned long observed = 0;
     int frameID = 0, lastAck = 0;
-    std::map<int, Clock::time_point> flights;
-    auto retry = Clock::now(), lastProbe = retry, budgetAt = retry;
+    fleetpost::VideoFlow flow;
+    auto retry = Clock::now(), budgetAt = retry;
     double budget = 0;
     J screenshot;
     auto screenshotDeadline = retry;
     while (running) {
+        auto seen = work.observe();
         auto now = Clock::now();
         auto revision = connectionRevision.load();
         if (started && (!online || !connected || observed != revision)) {
@@ -298,8 +336,9 @@ void network() {
             forwarding = false;
             screenshotDemand = false;
             audioStream.stop();
+            { std::lock_guard<std::mutex> l(stateMutex); activity = {}; }
             invalidate(true);
-            flights.clear();
+            flow.reset();
             screenshot = nullptr;
             {
                 std::lock_guard<std::mutex> lock(queueMutex);
@@ -417,19 +456,30 @@ void network() {
                         settings = std::move(next);
                     }
                     invalidate(true);
-                    flights.clear();
+                    flow.reset();
                     budget = 0;
                     budgetAt = now;
-                    if (action == "startVideo")
+                    if (action == "startVideo") {
                         forwarding = true;
+                        burstFor(snapshot().value("burstDuration", 3.0));
+                    }
+                    work.signal();
                     auto response = reply(r, action == "startVideo" ? J() : snapshot());
                     if (action != "startVideo")
                         response["type"] = "VideoStreamConfiguration";
                     send(response);
+                } else if (action == "burstFor") {
+                    if (!args.contains("seconds") || !args["seconds"].is_number())
+                        throw std::runtime_error("burstFor requires seconds");
+                    double seconds = args["seconds"];
+                    if (!std::isfinite(seconds) || seconds < 0 || seconds > 60)
+                        throw std::runtime_error("burstFor seconds must be 0..60");
+                    burstFor(seconds);
+                    if (r.contains("tag")) send(reply(r));
                 } else if (action == "stopVideo") {
                     forwarding = false;
                     invalidate(true);
-                    flights.clear();
+                    flow.reset();
                     send(reply(r));
                 } else if (action == "resetVideoStreamConfiguration") {
                     {
@@ -437,7 +487,7 @@ void network() {
                         settings = defaults();
                     }
                     invalidate(true);
-                    flights.clear();
+                    flow.reset();
                     auto response = reply(r, snapshot());
                     response["type"] = "VideoStreamConfiguration";
                     send(response);
@@ -453,6 +503,8 @@ void network() {
                     send(reply(r));
                 } else if (action == "stopAudio") {
                     audioStream.stop();
+                    { std::lock_guard<std::mutex> l(stateMutex); activity.audioUntil = 0; }
+                    work.signal();
                     send(reply(r));
                 } else if (action == "getAudioStreamConfiguration")
                     send(reply(r, audioStream.configuration()));
@@ -477,14 +529,23 @@ void network() {
                                    {"framesEncoded", encoded.load()},
                                    {"framesSent", sent.load()},
                                    {"framesDropped", dropped.load()},
-                                   {"inFlightFrames", flights.size()},
+                                   {"inFlightFrames", flow.flights.size()},
+                                   {"inFlightBytes", flow.inFlightBytes},
+                                   {"windowBytes", flow.window(targetFPS)},
+                                   {"ackRTTMs", flow.rtt * 1000},
+                                   {"baselineRTTMs", flow.baselineRTT * 1000},
+                                   {"pacingSlowdown", flow.slowdown},
+                                   {"targetFPS", targetFPS.load()},
+                                   {"lastEncodeMs", lastEncodeMs.load()},
+                                   {"lastFrameAgeMs", lastFrameAgeMs.load()},
+                                   {"minorFramesSkipped", minorFramesSkipped.load()},
                                    {"queuedWebSocketBytes", mediaSocket.bufferedAmount()},
                                    {"encoder", encoderInfo},
                                    {"audio", audioStream.diagnostics()},
                                    {"configuration", snapshot()}}));
                 } else if (action == "resetVideoTransport") {
                     invalidate(true);
-                    flights.clear();
+                    flow.reset();
                     lastAck = frameID;
                     send(reply(r));
                 } else if (action == "ackVideoFrame") {
@@ -496,8 +557,8 @@ void network() {
                          args.at("sourceGeneration") == currentGeneration()) &&
                         id > lastAck && id <= frameID) {
                         lastAck = id;
-                        for (auto it = flights.begin(); it != flights.end() && it->first <= id;)
-                            it = flights.erase(it);
+                        flow.ack(id, monotonicSeconds());
+                        work.signal();
                     }
                     if (r.contains("tag"))
                         send(reply(r));
@@ -518,8 +579,12 @@ void network() {
             screenshot = nullptr;
             screenshotDemand = false;
         }
+        bool permit = active && online && mediaSocket.bufferedAmount() == 0 &&
+                      (screenshotDemand || flow.permit(monotonicSeconds(), size_t(flow.averageBytes), targetFPS));
+        if (encoderPermitted.exchange(permit) != permit) work.signal();
+        if (transportSlowdown.exchange(flow.slowdown) != flow.slowdown) work.signal();
         if (!active || !online || mediaSocket.bufferedAmount() > 0) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            work.wait(seen, .005);
             continue;
         }
         fleetpost::AudioStream::Packet audio;
@@ -529,18 +594,19 @@ void network() {
                 value["bytes"] = audio.silenceBytes;
                 value["durationMs"] = audio.durationMs;
             }
-            send({{"type", audio.silenceBytes ? "AudioSilence" : "AudioFrame"},
+            bool delivered = send({{"type", audio.silenceBytes ? "AudioSilence" : "AudioFrame"},
                   {"status", "ok"},
                   {"value", value},
                   {"binaryLength", audio.bytes.size()}},
                  audio.bytes);
+            if (delivered && audio.audible) {
+                { std::lock_guard<std::mutex> l(stateMutex);
+                  activity.audioDelivered(monotonicSeconds(), true, audio.durationMs / 1000); }
+                work.signal();
+            }
         }
         if (!forwarding && !screenshotDemand) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
-            continue;
-        }
-        if (!screenshotDemand && flights.size() >= 2 && now - lastProbe < std::chrono::seconds(1)) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            work.wait(seen, .005);
             continue;
         }
         J conf = snapshot();
@@ -556,22 +622,28 @@ void network() {
             budget = std::min(budget + std::chrono::duration<double>(now - budgetAt).count() * bps,
                               std::max(double(pending.bytes.size()), bps));
             budgetAt = now;
-            if (!pending.bytes.empty() && (screenshotDemand || bps <= 0 || budget >= pending.bytes.size())) {
+            if (!pending.bytes.empty() &&
+                (screenshotDemand || flow.permit(monotonicSeconds(), pending.bytes.size(), targetFPS)) &&
+                (screenshotDemand || bps <= 0 || budget >= pending.bytes.size())) {
                 frame = std::move(pending);
                 pending = Frame();
             }
         }
         if (frame.bytes.empty()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            work.wait(seen, .005);
             continue;
         }
-        if (frame.epoch != epoch || millis() - frame.timestamp > 1000) {
+        if (frame.epoch != epoch || Clock::now() - frame.encodedAt > std::chrono::milliseconds(250)) {
             ++dropped;
+            invalidate(true); // Reconsider the newest cached frame even if AirPlay goes quiet.
             continue;
         }
         J value = {{"source", "UxPlay"},           {"sourceGeneration", frame.generation},
                    {"timestamp", frame.timestamp}, {"width", frame.width},
-                   {"height", frame.height},       {"size", frame.bytes.size()}};
+                   {"height", frame.height},       {"size", frame.bytes.size()},
+                   {"encodeMs", frame.encodeMs},
+                   {"captureToEncodeMs", std::chrono::duration<double, std::milli>(frame.encodedAt - frame.capturedAt).count()},
+                   {"encodeToSendMs", std::chrono::duration<double, std::milli>(Clock::now() - frame.encodedAt).count()}};
         if (!screenshot.is_null()) {
             auto response = reply(screenshot, value);
             response["type"] = "Screenshot";
@@ -579,24 +651,32 @@ void network() {
             send(response, frame.bytes);
             screenshot = nullptr;
             screenshotDemand = false;
+            work.signal();
             continue;
         }
-        if (flights.size() >= 2)
-            flights.clear();
-        lastProbe = now;
         value["frameId"] = ++frameID;
-        flights[frameID] = now;
         if (bps > 0)
             budget -= frame.bytes.size();
         value["flowControlVersion"] = conf["flowControlVersion"];
-        value["flowControlAlgorithm"] = "bounded-window-with-probe";
+        value["flowControlAlgorithm"] = "adaptive-byte-window";
         value["jpegQuality"] = conf["jpegQuality"];
         if (send({{"type", "VideoFrame"},
                   {"status", "notice"},
                   {"value", value},
                   {"binaryLength", frame.bytes.size()}},
-                 frame.bytes))
+                 frame.bytes)) {
+            flow.sent(frameID, frame.bytes.size(), monotonicSeconds());
             ++sent;
+            lastFrameAgeMs = std::chrono::duration<double, std::milli>(Clock::now() - frame.capturedAt).count();
+            std::lock_guard<std::mutex> l(frameMutex);
+            lastVideoSent = Clock::now();
+            if (frame.hasFingerprint) {
+                lastSentFingerprint = frame.fingerprint;
+                haveSentFingerprint = true;
+                fingerprintEpoch = frame.epoch;
+                fingerprintGeneration = frame.generation;
+            }
+        }
     }
     online = false;
     active = false;
@@ -685,6 +765,7 @@ extern "C" void fp_start() {
 extern "C" void fp_stop() {
     if (!running.exchange(false))
         return;
+    work.signal();
     mediaSocket.close();
     if (networkThread.joinable())
         networkThread.join();
@@ -723,6 +804,7 @@ extern "C" void fp_disconnected() {
         return;
     connected = false;
     forwarding = false;
+    { std::lock_guard<std::mutex> l(stateMutex); activity = {}; }
     audioStream.stop();
     ++connectionRevision;
     invalidate(false);
