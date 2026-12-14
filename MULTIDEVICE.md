@@ -42,6 +42,27 @@ cmake --build build/single -j 6
 
 ### IPv4 on a selected interface
 
+Use `--bind-lan` to automatically select the active wired LAN on macOS/Linux:
+
+```sh
+./build/uxplay --bind-lan -multi 40
+```
+
+It requires exactly one active physical Ethernet interface/address using private
+IPv4 (10/8, 172.16/12 or 192.168/16). DHCP and manually configured addresses both
+work, including /22 networks; no gateway or fixed subnet is required. Wi-Fi,
+VPNs, virtual interfaces and link-local addresses are excluded. If no suitable
+address exists, startup fails with an explanation; if several exist, it lists
+them so you can choose one with `-bind IP|IFACE` instead. Wi-Fi can still carry
+outgoing FleetPost/Internet traffic through normal OS routing.
+
+`./build/uxplay --bind-lan --print-network` prints the selected interface and
+IPv4 address and exits before starting AirPlay, Bonjour, renderers or FleetPost.
+Use `bind-lan` as a line in `.uxplayrc` for persistent configuration. As with other
+UxPlay options, command-line settings override the config file and the last
+`-bind`/`--bind-lan` wins. Multi-device workers inherit the supervisor's resolved
+address, including when automatic selection is configured in `.uxplayrc`.
+
 Add `-bind en0` (macOS Wi-Fi), `-bind eth0` (for example on Linux), or a local
 IPv4 address such as `-bind 192.168.1.10`. This binds the AirPlay listener and
 negotiated video/audio/timing ports to that IPv4 address, disables IPv6 listeners,
@@ -50,7 +71,7 @@ It also works without `-multi`; outgoing connections keep normal OS routing.
 
 This requires external Bonjour/Avahi DNS-SD (`-DUSE_DNS_SD=1`, already the macOS
 default). An unavailable/ambiguous address or `-p2p` combination fails at startup.
-Without `-bind`, the original dual-stack behavior is unchanged. If the interface's
+Without either binding option, the original dual-stack behavior is unchanged. If the interface's
 IPv4 address changes, restart UxPlay to select the new address.
 
 ## Architecture and orchestration boundary
@@ -194,6 +215,15 @@ send real encrypted video.
 python3 multidevice/tests/test_receiver.py build/uxplay
 python3 multidevice/tests/test_receiver.py build/uxplay --single
 python3 multidevice/tests/test_receiver.py build/single/uxplay --single
+```
+
+Automatic-selection and startup/config regression tests run without advertising
+a receiver or contacting FleetPost:
+
+```sh
+cmake -S . -B build -DBUILD_NETWORK_TESTS=ON
+cmake --build build -j 6
+ctest --test-dir build -R '^(lan_selection|network_cli)$' --output-on-failure
 ```
 
 To check `-bind` with actual receiver sockets and Bonjour on a local LAN address:

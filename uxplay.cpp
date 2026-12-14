@@ -77,6 +77,7 @@ extern "C" {
 }
 #include "lib/stream.h"
 #include "lib/logger.h"
+#include "network/lan.h"
 #include "lib/crypto.h"
 #include "renderers/video_renderer.h"
 #include "renderers/audio_renderer.h"
@@ -117,6 +118,7 @@ static dnssd_t *dnssd = NULL;
 static raop_t *raop = NULL;
 static logger_t *render_logger = NULL;
 static std::string bind_target, bind_address;
+static bool bind_lan = false, print_network = false;
 static unsigned int bind_interface_index = 0;
 static bool audio_sync = false;
 static bool video_sync = true;
@@ -1131,6 +1133,8 @@ static void print_info (char *name) {
     printf("-nh       Do not add \"@hostname\" at the end of AirPlay server name\n");
     printf("-bind IP|IFACE  Bind AirPlay listeners to one local IPv4 address/interface\n");
     printf("          and scope Bonjour to that interface (external DNS-SD required)\n");
+    printf("--bind-lan     Automatically bind AirPlay/Bonjour to the wired LAN IPv4 (macOS/Linux)\n");
+    printf("--print-network  Print the selected interface/address and exit (with --bind-lan or -bind)\n");
     printf("-h265     Support h265 (4K) video (with h265 versions of h264 plugins)\n");
     printf("-mp4 [fn] Record (non-HLS)audio/video to mp4 file \"fn.[n].[format].mp4\"\n");
     printf("          n=1,2,.. format = H264/5, ALAC/AAC. Default fn=\"recording\"\n");
@@ -1657,6 +1661,12 @@ static void parse_arguments (int argc, char *argv[]) {
                 exit(1);
             }
             bind_target = argv[++i];
+            bind_lan = false;
+        } else if (arg == "--bind-lan" || arg == "-bind-lan") {
+            bind_lan = true;
+            bind_target.clear();
+        } else if (arg == "--print-network" || arg == "-print-network") {
+            print_network = true;
         } else if (arg == "-rc") {
             i++;  //specifies startup file: has already been processed
         } else if (arg == "-allow") {
@@ -3478,14 +3488,31 @@ static int run_multidevice(int argc, char *argv[], const std::vector<char> &hw_a
 // Resolve once before creating any listeners or worker processes. An unavailable
 // address is an error, never a reason to fall back to wildcard binding.
 static void configure_bind_address() {
-    if (bind_target.empty()) return;
+    if (bind_target.empty() && !bind_lan) {
+        if (print_network) {
+            fprintf(stderr, "--print-network requires --bind-lan or -bind IP|IFACE\n");
+            exit(1);
+        }
+        return;
+    }
 #if defined(_WIN32) || !defined(EXTERNAL_DNS_SD)
-    fprintf(stderr, "-bind requires macOS/Linux with external Bonjour/Avahi DNS-SD (build with -DUSE_DNS_SD=1)\n");
+    fprintf(stderr, "-bind/--bind-lan requires macOS/Linux with external Bonjour/Avahi DNS-SD (build with -DUSE_DNS_SD=1)\n");
     exit(1);
 #else
     if (peer_to_peer) {
-        fprintf(stderr, "-bind cannot be combined with peer-to-peer/AWDL discovery\n");
+        fprintf(stderr, "-bind/--bind-lan cannot be combined with peer-to-peer/AWDL discovery\n");
         exit(1);
+    }
+    std::string automatic_interface;
+    if (bind_lan) {
+        try {
+            const auto lan = uxplay_network::discover_lan_ipv4();
+            bind_target = lan.address;
+            automatic_interface = lan.interface;
+        } catch (const std::exception &error) {
+            fprintf(stderr, "%s\n", error.what());
+            exit(1);
+        }
     }
     struct ifaddrs *interfaces = nullptr;
     if (getifaddrs(&interfaces)) {
@@ -3499,6 +3526,7 @@ static void configure_bind_address() {
         auto ipv4 = reinterpret_cast<struct sockaddr_in *>(item->ifa_addr);
         if (!inet_ntop(AF_INET, &ipv4->sin_addr, address, sizeof(address))) continue;
         if (bind_target != address && bind_target != item->ifa_name) continue;
+        if (!automatic_interface.empty() && automatic_interface != item->ifa_name) continue;
         if (!bind_address.empty() && (bind_address != address || interface_name != item->ifa_name)) {
             freeifaddrs(interfaces);
             fprintf(stderr, "-bind is ambiguous; specify a unique local IPv4 address\n");
@@ -3512,6 +3540,10 @@ static void configure_bind_address() {
     if (bind_address.empty() || !bind_interface_index) {
         fprintf(stderr, "-bind %s is not an IPv4 address/interface on this host that is up\n", bind_target.c_str());
         exit(1);
+    }
+    if (print_network) {
+        printf("AirPlay network: interface=%s address=%s (IPv4 only)\n", interface_name.c_str(), bind_address.c_str());
+        exit(0);
     }
     bool worker = false;
 #ifdef ENABLE_MULTIDEVICE

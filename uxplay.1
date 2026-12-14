@@ -8,6 +8,23 @@ uxplay \- start AirPlay server
 UxPlay 1.74: An open\-source AirPlay mirroring (+ audio streaming) server:
 .SH OPTIONS
 .TP
+\fB\-\-bind-lan\fR
+Automatically select one active physical Ethernet interface with a private IPv4
+address on macOS/Linux. DHCP is supported. Excludes Wi-Fi and virtual interfaces;
+fails if no suitable address or multiple addresses are found. Binds AirPlay
+control/media to that address and Bonjour to that interface. Requires external
+Bonjour/Avahi DNS-SD. Cannot be combined with peer-to-peer discovery. Restart
+after the address changes. Use a line containing bind-lan in .uxplayrc.
+.TP
+\fB\-bind\fR IP|IFACE
+Explicitly select a local IPv4 address or interface instead. The last binding
+option wins; command-line settings override the config file. Outgoing connections
+retain normal OS routing. Private multi-device worker control remains on loopback.
+.TP
+\fB\-\-print-network\fR
+With \fB\-\-bind-lan\fR or \fB\-bind\fR, print the selected interface and IPv4
+address and exit before starting AirPlay, Bonjour, renderers or FleetPost.
+.TP
 \fB\-multi\fR n
 Experimental: accept up to n peers (1-128) under one receiver name using isolated
 worker processes. Each worker plays audio; use \fB\-as 0\fR to mute all workers.

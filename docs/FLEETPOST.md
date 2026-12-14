@@ -11,6 +11,20 @@ cmake --build build/fp -j6
 ./build/fp/uxplay -multi 16 --fleetpost-config /absolute/path/studio.json
 ```
 
+For wired phones with Wi-Fi used for Internet/management, add `--bind-lan`:
+
+```sh
+./build/fp/uxplay --bind-lan -multi 40 --fleetpost-config /absolute/path/studio.json
+```
+
+It selects the current private Ethernet IPv4 address (DHCP is fine) for AirPlay
+listeners, media ports and Bonjour. FleetPost's outbound connection keeps normal
+OS routing. Use `--bind-lan --print-network` to inspect the choice without starting
+the receiver or contacting FleetPost. Linux builds need external Avahi DNS-SD
+(`-DUSE_DNS_SD=1`); macOS uses Bonjour by default. See
+[LAN binding](../MULTIDEVICE.md#ipv4-on-a-selected-interface) for ambiguity,
+config-file overrides and restart behavior after an address change.
+
 Keep your normal local video/audio sink options. In FleetPost, open **Devices →
 Providers and sites**, create a site and download provider credentials. The same
 file can be used by the HID controller and UxPlay, including on several machines:
