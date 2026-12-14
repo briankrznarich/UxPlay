@@ -1,4 +1,5 @@
-**FleetPost `fp` branch:** see [media client setup](docs/FLEETPOST.md).
+**FleetPost `fp` branch:** run `./setup-macos.sh` or `./setup-ubuntu.sh` to install
+dependencies and build. See [host setup](SETUP.md) and [media client setup](docs/FLEETPOST.md).
 
 > **Experimental fork feature:** `-multi N` adds multiple screen-mirroring workers
 > behind one advertised receiver. See [MULTIDEVICE.md](MULTIDEVICE.md) for build/run

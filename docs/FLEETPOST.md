@@ -5,6 +5,12 @@ This branch starts from the multidevice receiver, merged with upstream through
 
 ## Build and connect
 
+For a new host, `./setup-macos.sh` or `./setup-ubuntu.sh` installs dependencies and
+builds `build/fp/uxplay`. Credentials are optional at this stage. See
+[initial host setup](../SETUP.md) for unattended options and prerequisites.
+
+Or configure/build manually when dependencies are already installed:
+
 ```sh
 cmake -S . -B build/fp -DENABLE_FLEETPOST=ON
 cmake --build build/fp -j6

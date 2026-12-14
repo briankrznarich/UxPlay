@@ -3,6 +3,10 @@ cmake_minimum_required( VERSION 3.13 )
 project( uxplay )
 
 option(ENABLE_ASAN "Enable AddressSanitizer for memory debugging" OFF)
+set(UXPLAY_PKG_CONFIG_PATH "" CACHE STRING "Explicit pkg-config search path for dependencies (used by macOS setup)")
+if(UXPLAY_PKG_CONFIG_PATH)
+  set(ENV{PKG_CONFIG_PATH} "${UXPLAY_PKG_CONFIG_PATH}")
+endif()
 
 
 message( STATUS "Project name: " ${PROJECT_NAME} )
