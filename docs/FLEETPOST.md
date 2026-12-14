@@ -36,6 +36,21 @@ simultaneous login bursts. These files are mode 0600. The containing directory m
 be writable. TLS verification is on; `--fleetpost-insecure` allows explicitly
 unverified development certificates.
 
+## Photo presentation experiment
+
+Use `-no-photos` to stop advertising AirPlay photo streaming, slideshows and
+photo caching (feature bits 1, 5 and 13). Mirroring, audio, pairing, codec and
+video/HLS settings remain unchanged. Both Bonjour and `/info` use this same
+feature mask. This tests whether Photos will retain the phone UI instead of
+switching to a separate media presentation; it is not a guaranteed iOS override.
+
+For local startup, add `no-photos` on its own line in `~/.uxplayrc` (or the file
+selected by `-rc`/`UXPLAYRC`). Restart UxPlay and disconnect/reconnect AirPlay on
+the phone; refreshing FleetPost alone does not renegotiate AirPlay capabilities.
+Remove the option to restore the previous behavior, or pass `-no-photos no` to
+override an enabled configuration-file setting. Supervisor workers inherit the
+command-line options and read the same startup configuration.
+
 ## Responsibility and protocol
 
 UxPlay is an outbound media provider on `/provider/fp`. It has no HTTP web server,

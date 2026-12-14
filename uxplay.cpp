@@ -202,6 +202,7 @@ static bool h265_support = false;
 static int n_video_renderers = 0;
 static int n_audio_renderers = 0;
 static bool hls_support = false;
+static bool photo_support = true;
 static std::string lang_requested = "";
 static std::string lang_subtitles = "";
 static std::string lang_system = "";
@@ -1205,6 +1206,8 @@ static void print_info (char *name) {
     printf("-nc       Do NOT  Close video window when client stops mirroring\n");
     printf("-nc no    Cancel the -nc option (DO close video window) \n");
     printf("-nohold   Drop current connection when new client connects.\n");
+    printf("-no-photos Disable AirPlay photo, slideshow and photo-cache advertisements\n");
+    printf("-no-photos no  Restore those advertisements (default)\n");
     printf("-restrict Restrict clients to those specified by \"-allow <deviceID>\"\n");
     printf("          UxPlay displays deviceID when a client attempts to connect\n");
     printf("          Use \"-restrict no\" for no client restrictions (default)\n");
@@ -2111,6 +2114,12 @@ static void parse_arguments (int argc, char *argv[]) {
             }
         } else if (arg == "-nohold") {
             nohold = 1;
+        } else if (arg == "-no-photos") {
+            photo_support = false;
+            if (i + 1 < argc && !strcmp(argv[i + 1], "no")) {
+                photo_support = true;
+                i++;
+            }
         } else if (arg == "-al") {
 	    int n;
             char *end;
@@ -2555,12 +2564,12 @@ static int start_dnssd(std::vector<char> hw_addr, std::string name) {
      * default: FEATURES_1 = 0x5A7FFEE6, FEATURES_2 = 0 */
 
     dnssd_set_airplay_features(dnssd,  0, 0); // AirPlay video supported 
-    dnssd_set_airplay_features(dnssd,  1, 1); // photo supported 
+    dnssd_set_airplay_features(dnssd,  1, (int) photo_support); // photo supported
     dnssd_set_airplay_features(dnssd,  2, 1); // video protected with FairPlay DRM 
     dnssd_set_airplay_features(dnssd,  3, 0); // volume control supported for videos
 
     dnssd_set_airplay_features(dnssd,  4, 0); // http live streaming (HLS) supported
-    dnssd_set_airplay_features(dnssd,  5, 1); // slideshow supported 
+    dnssd_set_airplay_features(dnssd,  5, (int) photo_support); // slideshow supported
     dnssd_set_airplay_features(dnssd,  6, 1); // 
     dnssd_set_airplay_features(dnssd,  7, 1); // mirroring supported
 
@@ -2570,7 +2579,7 @@ static int start_dnssd(std::vector<char> hw_addr, std::string name) {
     dnssd_set_airplay_features(dnssd, 11, 1); // audio packet redundancy supported
 
     dnssd_set_airplay_features(dnssd, 12, 1); // FaiPlay secure auth supported 
-    dnssd_set_airplay_features(dnssd, 13, 1); // photo preloading  supported 
+    dnssd_set_airplay_features(dnssd, 13, (int) photo_support); // photo preloading supported
     dnssd_set_airplay_features(dnssd, 14, 1); // Authentication bit 4:  FairPlay authentication
     dnssd_set_airplay_features(dnssd, 15, 1); // Metadata bit 1 support:   Artwork 
 
@@ -2634,6 +2643,10 @@ static int start_dnssd(std::vector<char> hw_addr, std::string name) {
     dnssd_set_airplay_features(dnssd, 60, 0); // Supports Audo Media Data Control         
     dnssd_set_airplay_features(dnssd, 61, 0); // Supports RFC2198 redundancy
     */
+
+    if (!photo_support) {
+        LOGI("AirPlay photo, slideshow and photo-cache advertisements disabled");
+    }
 
     /* needed for HLS video support */
     dnssd_set_airplay_features(dnssd, 0, (int) hls_support);
